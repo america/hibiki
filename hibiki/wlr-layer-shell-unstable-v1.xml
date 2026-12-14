@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="wlr_layer_shell_unstable_v1">
+  <copyright>
+    Copyright 2017 Drew DeVault
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="zwlr_layer_shell_v1" version="4">
+    <enum name="error">
+      <entry name="role" value="0" summary="wl_surface has another role"/>
+      <entry name="invalid_layer" value="1" summary="layer value is invalid"/>
+      <entry name="already_constructed" value="2" summary="wl_surface has a buffer attached or committed"/>
+    </enum>
+    <enum name="layer">
+      <entry name="background" value="0" summary="background layer"/>
+      <entry name="bottom" value="1" summary="bottom layer"/>
+      <entry name="top" value="2" summary="top layer"/>
+      <entry name="overlay" value="3" summary="overlay layer"/>
+    </enum>
+    <request name="get_layer_surface">
+      <arg name="id" type="new_id" interface="zwlr_layer_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="output" type="object" interface="wl_output" allow-null="true"/>
+      <arg name="layer" type="uint" enum="layer"/>
+      <arg name="namespace" type="string"/>
+    </request>
+    <request name="destroy" type="destructor" since="3"/>
+  </interface>
+
+  <interface name="zwlr_layer_surface_v1" version="4">
+    <enum name="keyboard_interactivity">
+      <entry name="none" value="0" summary="no keyboard focus is possible"/>
+      <entry name="exclusive" value="1" summary="request exclusive keyboard focus"/>
+      <entry name="on_demand" value="2" since="4" summary="request regular keyboard focus semantics"/>
+    </enum>
+    <enum name="error">
+      <entry name="invalid_surface_state" value="0" summary="provided surface state is invalid"/>
+      <entry name="invalid_size" value="1" summary="size is invalid"/>
+      <entry name="invalid_anchor" value="2" summary="anchor bitfield is invalid"/>
+      <entry name="invalid_keyboard_interactivity" value="3" summary="keyboard interactivity is invalid"/>
+    </enum>
+    <enum name="anchor">
+      <entry name="top" value="1" summary="the top edge of the anchor rectangle"/>
+      <entry name="bottom" value="2" summary="the bottom edge of the anchor rectangle"/>
+      <entry name="left" value="4" summary="the left edge of the anchor rectangle"/>
+      <entry name="right" value="8" summary="the right edge of the anchor rectangle"/>
+    </enum>
+    <event name="configure">
+      <arg name="serial" type="uint" summary="serial of the configure event"/>
+      <arg name="width" type="uint" summary="window width"/>
+      <arg name="height" type="uint" summary="window height"/>
+    </event>
+    <event name="closed"/>
+    <request name="set_size">
+      <arg name="width" type="uint" summary="window width"/>
+      <arg name="height" type="uint" summary="window height"/>
+    </request>
+    <request name="set_anchor">
+      <arg name="anchor" type="uint" enum="anchor" summary="anchor bitfield"/>
+    </request>
+    <request name="set_exclusive_zone">
+      <arg name="zone" type="int" summary="exclusive zone size"/>
+    </request>
+    <request name="set_margin">
+      <arg name="top" type="int" summary="top margin"/>
+      <arg name="right" type="int" summary="right margin"/>
+      <arg name="bottom" type="int" summary="bottom margin"/>
+      <arg name="left" type="int" summary="left margin"/>
+    </request>
+    <request name="set_keyboard_interactivity">
+      <arg name="keyboard_interactivity" type="uint" enum="keyboard_interactivity" summary="keyboard interactivity mode"/>
+    </request>
+    <request name="get_popup">
+      <arg name="popup" type="object" interface="xdg_popup"/>
+    </request>
+    <request name="ack_configure">
+      <arg name="serial" type="uint" summary="serial of the configure event"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+    <request name="set_layer" since="2">
+      <arg name="layer" type="uint" enum="zwlr_layer_shell_v1.layer"/>
+    </request>
+  </interface>
+</protocol>

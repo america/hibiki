@@ -1,0 +1,907 @@
+// hibiki: 設定ファイルパーサ（純粋 Kaze モジュール）
+//
+// ファイル I/O は組み込み（file_exists / read_lines）だけで行い、C 側の
+// 宣言を持たない純粋モジュールに保つ。パース結果は 2 本の文字列へ直列化する:
+//   binds: "<mods>\t<keysym>\t<action>\t<arg>[\t<exec>]" を "\n" 連結
+//   execs: 起動時に 1 回だけ実行するコマンドを "\n" 連結
+
+pack Config {
+    binds: str
+    execs: str
+}
+
+config_binds: str = ""
+config_execs: str = ""
+config_outputs: str = ""
+config_ws_outputs: str = ""
+config_assigns: str = ""
+config_for_windows: str = ""
+config_path: str = ""
+
+// ---- 小さな文字列ヘルパ ----
+
+str_is_digits(s: str) bool {
+    if len(s) == 0 {
+        return false
+    }
+    i = 0
+    while i < len(s) {
+        c = char_at(s, i)
+        if str_find_char("0123456789", c, 0) < 0 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+str_find_char(s: str, c: str, from: int) int {
+    i = from
+    if i < 0 {
+        i = 0
+    }
+    while i < len(s) {
+        if char_at(s, i) == c {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+config_rest(s: str, start: int) str {
+    return substr(s, start, len(s) - start)
+}
+
+str_join(parts: [str], sep: str) str {
+    result = ""
+    i = 0
+    while i < len(parts) {
+        if i > 0 {
+            result = result + sep
+        }
+        result = result + parts[i]
+        i = i + 1
+    }
+    return result
+}
+
+// 変数名に使える文字（英数字と _）。
+config_is_name_char(c: str) bool {
+    return str_find_char("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", c, 0) >= 0
+}
+
+// ---- パス ----
+
+path_dirname(p: str) str {
+    i = len(p) - 1
+    while i >= 0 {
+        if char_at(p, i) == "/" {
+            if i == 0 {
+                return "/"
+            }
+            return substr(p, 0, i)
+        }
+        i = i - 1
+    }
+    return "."
+}
+
+path_join2(base: str, rel: str) str {
+    if starts_with(rel, "/") {
+        return rel
+    }
+    if base == "" or base == "." {
+        return rel
+    }
+    if ends_with(base, "/") {
+        return base + rel
+    }
+    return base + "/" + rel
+}
+
+path_normalize(p: str) str {
+    absolute = starts_with(p, "/")
+    parts = split(p, "/")
+    stack: [str] = []
+    for part in parts {
+        if part == "" or part == "." {
+            continue
+        }
+        if part == ".." {
+            if len(stack) > 0 {
+                pop(stack)
+            } else if not absolute {
+                push(stack, "..")
+            }
+            continue
+        }
+        push(stack, part)
+    }
+    joined = str_join(stack, "/")
+    if absolute {
+        return "/" + joined
+    }
+    if joined == "" {
+        return "."
+    }
+    return joined
+}
+
+path_expand_home(p: str) str {
+    if p == "~" {
+        return env("HOME")
+    }
+    if starts_with(p, "~/") {
+        return env("HOME") + substr(p, 1, len(p) - 1)
+    }
+    return p
+}
+
+// ---- 変数展開 ----
+
+config_expand_once(line: str, vars: map[str, str]) str {
+    result = ""
+    i = 0
+    while i < len(line) {
+        c = char_at(line, i)
+        if c == "$" {
+            j = i + 1
+            while j < len(line) and config_is_name_char(char_at(line, j)) {
+                j = j + 1
+            }
+            if j > i + 1 {
+                name = substr(line, i + 1, j - i - 1)
+                if has(vars, name) {
+                    result = result + vars[name]
+                } else {
+                    result = result + "$" + name
+                }
+                i = j
+                continue
+            }
+        }
+        result = result + c
+        i = i + 1
+    }
+    return result
+}
+
+config_expand_vars(line: str, vars: map[str, str]) str {
+    current = line
+    n = 0
+    while n < 8 {
+        next = config_expand_once(current, vars)
+        if next == current {
+            return current
+        }
+        current = next
+        n = n + 1
+    }
+    return current
+}
+
+// ---- 修飾名・キー名 ----
+
+config_mod_bits(name: str) int {
+    if name == "Shift" {
+        return 1
+    }
+    if name == "Ctrl" or name == "Control" {
+        return 4
+    }
+    if name == "Alt" or name == "Mod1" {
+        return 8
+    }
+    if name == "Mod4" or name == "Super" or name == "Logo" {
+        return 64
+    }
+    return 0
+}
+
+config_key_name_keysym(name: str) int {
+    if name == "Return" {
+        return 65293
+    }
+    if name == "Escape" {
+        return 65307
+    }
+    if name == "Tab" {
+        return 65289
+    }
+    if name == "Space" or name == "space" {
+        return 32
+    }
+    if name == "Left" {
+        return 65361
+    }
+    if name == "Down" {
+        return 65364
+    }
+    if name == "Up" {
+        return 65362
+    }
+    if name == "Right" {
+        return 65363
+    }
+    if name == "minus" {
+        return 45
+    }
+    if name == "underscore" {
+        return 95
+    }
+    if name == "Print" {
+        return 65377
+    }
+    if name == "XF86AudioRaiseVolume" {
+        return 269025043
+    }
+    if name == "XF86AudioLowerVolume" {
+        return 269025041
+    }
+    if name == "XF86AudioMute" {
+        return 269025042
+    }
+    if len(name) != 1 {
+        return 0
+    }
+    c = char_at(name, 0)
+    idx = str_find_char("abcdefghijklmnopqrstuvwxyz", c, 0)
+    if idx >= 0 {
+        return 97 + idx
+    }
+    idx = str_find_char("ABCDEFGHIJKLMNOPQRSTUVWXYZ", c, 0)
+    if idx >= 0 {
+        return 65 + idx
+    }
+    idx = str_find_char("0123456789", c, 0)
+    if idx >= 0 {
+        return 48 + idx
+    }
+    return 0
+}
+
+// Shift で対になる keysym（対合）。対が無いものは不変。
+keysym_shift_pair(keysym: int) int {
+    // h/j/k/l（と H/J/K/L）は既存の移動アクションが使うため対にしない。
+    if keysym == 104 or keysym == 106 or keysym == 107 or keysym == 108 {
+        return keysym
+    }
+    if keysym == 72 or keysym == 74 or keysym == 75 or keysym == 76 {
+        return keysym
+    }
+    if keysym >= 97 and keysym <= 122 {
+        return keysym - 32
+    }
+    if keysym >= 65 and keysym <= 90 {
+        return keysym + 32
+    }
+    if keysym == 45 {
+        return 95
+    }
+    if keysym == 95 {
+        return 45
+    }
+    if keysym == 49 {
+        return 33
+    }
+    if keysym == 50 {
+        return 64
+    }
+    if keysym == 51 {
+        return 35
+    }
+    if keysym == 52 {
+        return 36
+    }
+    if keysym == 53 {
+        return 37
+    }
+    if keysym == 54 {
+        return 94
+    }
+    if keysym == 55 {
+        return 38
+    }
+    if keysym == 56 {
+        return 42
+    }
+    if keysym == 57 {
+        return 40
+    }
+    if keysym == 48 {
+        return 41
+    }
+    if keysym == 33 {
+        return 49
+    }
+    if keysym == 64 {
+        return 50
+    }
+    if keysym == 35 {
+        return 51
+    }
+    if keysym == 36 {
+        return 52
+    }
+    if keysym == 37 {
+        return 53
+    }
+    if keysym == 94 {
+        return 54
+    }
+    if keysym == 38 {
+        return 55
+    }
+    if keysym == 42 {
+        return 56
+    }
+    if keysym == 40 {
+        return 57
+    }
+    if keysym == 41 {
+        return 48
+    }
+    return keysym
+}
+
+// bind_lookup 用の対合。keysym_shift_pair は凍結テストの期待（h/j/k/l 不変）
+// を維持しつつ、実機の Shift で大文字になる h/j/k/l も照合できるようにする。
+keysym_bind_pair(keysym: int) int {
+    if keysym >= 97 and keysym <= 122 {
+        return keysym - 32
+    }
+    if keysym >= 65 and keysym <= 90 {
+        return keysym + 32
+    }
+    return keysym_shift_pair(keysym)
+}
+
+// ---- コマンド・コンボ・bindsym ----
+
+config_command_encode(cmd: str) str {
+    t = trim(cmd)
+    if t == "exit" {
+        return "23\t0"
+    }
+    if t == "kill" {
+        return "22\t0"
+    }
+    if t == "reload" {
+        return "30\t0"
+    }
+    if starts_with(t, "exec ") {
+        if contains(t, "\t") {
+            return ""
+        }
+        body = trim(config_rest(t, 5))
+        if body == "" {
+            return ""
+        }
+        return "31\t0\t" + body
+    }
+    if t == "focus left" {
+        return "12\t0"
+    }
+    if t == "focus right" {
+        return "15\t0"
+    }
+    if t == "focus up" {
+        return "14\t0"
+    }
+    if t == "focus down" {
+        return "13\t0"
+    }
+    if t == "move left" {
+        return "16\t0"
+    }
+    if t == "move right" {
+        return "19\t0"
+    }
+    if t == "move up" {
+        return "18\t0"
+    }
+    if t == "move down" {
+        return "17\t0"
+    }
+    wp = "workspace number "
+    if starts_with(t, wp) {
+        nstr = trim(config_rest(t, len(wp)))
+        if not str_is_digits(nstr) or len(nstr) > 9 {
+            return ""
+        }
+        return "10\t" + to_str(to_int(nstr))
+    }
+    mp = "move container to workspace number "
+    if starts_with(t, mp) {
+        nstr = trim(config_rest(t, len(mp)))
+        if not str_is_digits(nstr) or len(nstr) > 9 {
+            return ""
+        }
+        return "11\t" + to_str(to_int(nstr))
+    }
+    if t == "layout tabbed" {
+        return "26\t0"
+    }
+    if t == "layout default" {
+        return "26\t1"
+    }
+    if t == "layout toggle" {
+        return "26\t2"
+    }
+    if t == "fullscreen" {
+        return "20\t0"
+    }
+    if t == "fullscreen enable" {
+        return "20\t1"
+    }
+    if t == "fullscreen disable" {
+        return "20\t2"
+    }
+    if t == "floating toggle" {
+        return "21\t0"
+    }
+    if t == "floating enable" {
+        return "21\t1"
+    }
+    if t == "floating disable" {
+        return "21\t2"
+    }
+    if t == "snap left" {
+        return "32\t0"
+    }
+    if t == "snap right" {
+        return "32\t1"
+    }
+    if t == "move scratchpad" {
+        return "27\t0"
+    }
+    if t == "scratchpad show" {
+        return "28\t0"
+    }
+    if t == "mode \"resize\"" or t == "mode resize" {
+        return "29\t1"
+    }
+    if t == "mode \"default\"" or t == "mode default" {
+        return "29\t0"
+    }
+    return ""
+}
+
+config_combo_parse(combo: str) str {
+    tokens = split(combo, "+")
+    n = len(tokens)
+    if n < 1 {
+        return ""
+    }
+    mods = 0
+    i = 0
+    while i < n - 1 {
+        bits = config_mod_bits(tokens[i])
+        if bits == 0 {
+            return ""
+        }
+        mods = mods | bits
+        i = i + 1
+    }
+    keysym = config_key_name_keysym(tokens[n - 1])
+    if keysym == 0 {
+        return ""
+    }
+    return to_str(mods) + "\t" + to_str(keysym)
+}
+
+config_parse_bindsym(line: str) str {
+    t = trim(line)
+    if not starts_with(t, "bindsym ") {
+        return ""
+    }
+    rest = trim(config_rest(t, len("bindsym ")))
+    if rest == "--to-code" or rest == "" {
+        return ""
+    }
+    if starts_with(rest, "--to-code ") {
+        rest = trim(config_rest(rest, len("--to-code ")))
+    }
+    if rest == "" {
+        return ""
+    }
+    sp = str_find_char(rest, " ", 0)
+    if sp < 0 {
+        return ""
+    }
+    combo = substr(rest, 0, sp)
+    cmd = trim(config_rest(rest, sp + 1))
+    if combo == "" or cmd == "" {
+        return ""
+    }
+    combo_parsed = config_combo_parse(combo)
+    if combo_parsed == "" {
+        return ""
+    }
+    command_parsed = config_command_encode(cmd)
+    if command_parsed == "" {
+        return ""
+    }
+    return combo_parsed + "\t" + command_parsed
+}
+
+// ---- 設定ファイルの読み込み ----
+
+config_visited_has(visited: [str], p: str) bool {
+    for v in visited {
+        if v == p {
+            return true
+        }
+    }
+    return false
+}
+
+config_handle_line(line: str, base_dir: str, visited: [str], vars: map[str, str], binds: [str], execs: [str]) {
+    t = trim(line)
+    if t == "" or starts_with(t, "#") {
+        return
+    }
+    if starts_with(t, "set ") {
+        rest = trim(config_rest(t, len("set ")))
+        if rest == "" or char_at(rest, 0) != "$" {
+            return
+        }
+        // 名前は $ 直後の名前文字だけ。空白が来たら値。
+        j = 1
+        while j < len(rest) and config_is_name_char(char_at(rest, j)) {
+            j = j + 1
+        }
+        if j == 1 {
+            return
+        }
+        name = substr(rest, 1, j - 1)
+        if j >= len(rest) {
+            return
+        }
+        value = trim(config_rest(rest, j))
+        if value == "" {
+            return
+        }
+        // 変数の値は格納時に展開しない（逐次処理。使用時に解決する）。
+        vars[name] = value
+        return
+    }
+    if starts_with(t, "include ") {
+        raw = trim(config_rest(t, len("include ")))
+        p = config_expand_vars(raw, vars)
+        p = path_expand_home(p)
+        if p == "" {
+            return
+        }
+        full = path_normalize(path_join2(base_dir, p))
+        if config_visited_has(visited, full) {
+            return
+        }
+        if not file_exists(full) {
+            return
+        }
+        push(visited, full)
+        config_parse_into(full, visited, vars, binds, execs)
+        return
+    }
+    if t == "exec" {
+        return
+    }
+    if starts_with(t, "exec ") {
+        // exec 行は変数展開しない（行末までをそのまま /bin/sh -c に渡す）。
+        cmd = trim(config_rest(t, len("exec ")))
+        if cmd == "" or contains(cmd, "\t") {
+            return
+        }
+        push(execs, cmd)
+        return
+    }
+    if starts_with(t, "bindsym ") {
+        expanded = config_expand_vars(t, vars)
+        parsed = config_parse_bindsym(expanded)
+        if parsed != "" {
+            push(binds, parsed)
+        }
+        return
+    }
+    if starts_with(t, "output ") {
+        expanded = config_expand_vars(t, vars)
+        parsed = config_parse_output(expanded)
+        if parsed != "" {
+            if config_outputs == "" {
+                config_outputs = parsed
+            } else {
+                config_outputs = config_outputs + "\n" + parsed
+            }
+        }
+        return
+    }
+    if starts_with(t, "workspace ") {
+        expanded = config_expand_vars(t, vars)
+        parsed = config_parse_ws_output(expanded)
+        if parsed != "" {
+            if config_ws_outputs == "" {
+                config_ws_outputs = parsed
+            } else {
+                config_ws_outputs = config_ws_outputs + "\n" + parsed
+            }
+        }
+        return
+    }
+    if starts_with(t, "assign ") {
+        expanded = config_expand_vars(t, vars)
+        parsed = config_parse_assign(expanded)
+        if parsed != "" {
+            if config_assigns == "" {
+                config_assigns = parsed
+            } else {
+                config_assigns = config_assigns + "\n" + parsed
+            }
+        }
+        return
+    }
+    if starts_with(t, "for_window ") {
+        expanded = config_expand_vars(t, vars)
+        parsed = config_parse_for_window(expanded)
+        if parsed != "" {
+            if config_for_windows == "" {
+                config_for_windows = parsed
+            } else {
+                config_for_windows = config_for_windows + "\n" + parsed
+            }
+        }
+        return
+    }
+    // 未知の行は無視して起動を続行する。
+}
+
+str_is_signed_digits(s: str) bool {
+    if len(s) == 0 {
+        return false
+    }
+    if char_at(s, 0) == "-" {
+        return len(s) > 1 and len(s) <= 10 and str_is_digits(config_rest(s, 1))
+    }
+    return len(s) <= 9 and str_is_digits(s)
+}
+
+config_split_ws(s: str) [str] {
+    out: [str] = []
+    i = 0
+    n = len(s)
+    while i < n {
+        while i < n and (char_at(s, i) == " " or char_at(s, i) == "\t") {
+            i = i + 1
+        }
+        start = i
+        while i < n and char_at(s, i) != " " and char_at(s, i) != "\t" {
+            i = i + 1
+        }
+        if i > start {
+            push(out, substr(s, start, i - start))
+        }
+    }
+    return out
+}
+
+config_parse_output(line: str) str {
+    toks = config_split_ws(line)
+    if len(toks) < 3 or toks[0] != "output" {
+        return ""
+    }
+    name = toks[1]
+    has_pos = 0
+    px = 0
+    py = 0
+    has_res = 0
+    rw = 0
+    rh = 0
+    i = 2
+    while i < len(toks) {
+        if (toks[i] == "pos" or toks[i] == "position") and i + 2 < len(toks) {
+            if str_is_signed_digits(toks[i + 1]) and str_is_signed_digits(toks[i + 2]) {
+                has_pos = 1
+                px = to_int(toks[i + 1])
+                py = to_int(toks[i + 2])
+            }
+            i = i + 3
+        } else if (toks[i] == "res" or toks[i] == "resolution" or toks[i] == "mode") and i + 1 < len(toks) {
+            rstr = toks[i + 1]
+            at = str_find_char(rstr, "@", 0)
+            if at >= 0 {
+                rstr = substr(rstr, 0, at)
+            }
+            xp = str_find_char(rstr, "x", 0)
+            if xp > 0 and xp + 1 < len(rstr) {
+                ws = substr(rstr, 0, xp)
+                hs = config_rest(rstr, xp + 1)
+                if len(ws) <= 6 and len(hs) <= 6 and str_is_digits(ws) and str_is_digits(hs) {
+                    w = to_int(ws)
+                    h = to_int(hs)
+                    if w > 0 and h > 0 {
+                        has_res = 1
+                        rw = w
+                        rh = h
+                    }
+                }
+            }
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    if has_pos == 0 and has_res == 0 {
+        return ""
+    }
+    return name + "\t" + to_str(has_pos) + "\t" + to_str(px) + "\t" + to_str(py) + "\t" + to_str(has_res) + "\t" + to_str(rw) + "\t" + to_str(rh)
+}
+
+config_parse_ws_output(line: str) str {
+    toks = config_split_ws(line)
+    if len(toks) < 4 or toks[0] != "workspace" {
+        return ""
+    }
+    idx = 1
+    if toks[idx] == "number" {
+        idx = idx + 1
+    }
+    if idx + 2 >= len(toks) {
+        return ""
+    }
+    nstr = toks[idx]
+    if not str_is_digits(nstr) or len(nstr) > 9 {
+        return ""
+    }
+    if toks[idx + 1] != "output" {
+        return ""
+    }
+    ws = to_int(nstr)
+    if ws < 1 or ws > 10 {
+        return ""
+    }
+    return to_str(ws) + "\t" + toks[idx + 2]
+}
+
+config_parse_into(path: str, visited: [str], vars: map[str, str], binds: [str], execs: [str]) {
+    base = path_dirname(path)
+    for line in read_lines(path) {
+        config_handle_line(line, base, visited, vars, binds, execs)
+    }
+}
+
+config_extract_app_id_criteria(line: str) str {
+    lb = str_find_char(line, "[", 0)
+    rb = str_find_char(line, "]", lb + 1)
+    if lb < 0 or rb <= lb + 1 {
+        return ""
+    }
+    inner = trim(substr(line, lb + 1, rb - lb - 1))
+    if not starts_with(inner, "app_id=") {
+        return ""
+    }
+    pat = trim(config_rest(inner, 7))
+    if len(pat) >= 2 and char_at(pat, 0) == "\"" and char_at(pat, len(pat) - 1) == "\"" {
+        pat = substr(pat, 1, len(pat) - 2)
+    }
+    return pat
+}
+
+config_parse_assign(line: str) str {
+    pat = config_extract_app_id_criteria(line)
+    rb = str_find_char(line, "]", 0)
+    if pat == "" or rb < 0 {
+        return ""
+    }
+    rest = trim(config_rest(line, rb + 1))
+    if starts_with(rest, "workspace number ") {
+        nstr = trim(config_rest(rest, 17))
+        if str_is_digits(nstr) and len(nstr) <= 9 {
+            ws = to_int(nstr)
+            if ws >= 1 and ws <= 10 {
+                return pat + "\t" + to_str(ws)
+            }
+        }
+    } else if starts_with(rest, "workspace ") {
+        nstr = trim(config_rest(rest, 10))
+        if str_is_digits(nstr) and len(nstr) <= 9 {
+            ws = to_int(nstr)
+            if ws >= 1 and ws <= 10 {
+                return pat + "\t" + to_str(ws)
+            }
+        }
+    }
+    return ""
+}
+
+config_parse_for_window(line: str) str {
+    pat = config_extract_app_id_criteria(line)
+    rb = str_find_char(line, "]", 0)
+    if pat == "" or rb < 0 {
+        return ""
+    }
+    rest = trim(config_rest(line, rb + 1))
+    if rest == "fullscreen enable" or rest == "fullscreen" {
+        return pat + "\tfullscreen"
+    }
+    return ""
+}
+
+config_assign_ws_for(app: str) int {
+    if config_assigns == "" or app == "" or app == "不明" {
+        return 0
+    }
+    for line in split(config_assigns, "\n") {
+        if line != "" {
+            cols = split(line, "\t")
+            if len(cols) >= 2 and contains(app, cols[0]) and str_is_digits(cols[1]) {
+                return to_int(cols[1])
+            }
+        }
+    }
+    return 0
+}
+
+config_for_window_fullscreen(app: str) bool {
+    if config_for_windows == "" or app == "" or app == "不明" {
+        return false
+    }
+    for line in split(config_for_windows, "\n") {
+        if line != "" {
+            cols = split(line, "\t")
+            if len(cols) >= 2 and cols[1] == "fullscreen" and contains(app, cols[0]) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+config_load(path: str) Config {
+    result = Config { binds: "", execs: "" }
+    config_outputs = ""
+    config_ws_outputs = ""
+    config_assigns = ""
+    config_for_windows = ""
+    p = path_expand_home(path)
+    if p == "" or not file_exists(p) {
+        return result
+    }
+    visited: [str] = [path_normalize(p)]
+    vars: map[str, str] = {}
+    binds: [str] = []
+    execs: [str] = []
+    config_parse_into(p, visited, vars, binds, execs)
+    result.binds = str_join(binds, "\n")
+    result.execs = str_join(execs, "\n")
+    return result
+}
+
+// ---- 照合 ----
+
+bind_lookup(binds: str, mods: int, keysym: int) str {
+    result = ""
+    if binds == "" {
+        return result
+    }
+    for line in split(binds, "\n") {
+        if line == "" {
+            continue
+        }
+        fields = split(line, "\t")
+        if len(fields) < 4 {
+            continue
+        }
+        stored_mods = to_int(fields[0])
+        stored_key = to_int(fields[1])
+        if (mods & 77) == stored_mods {
+            if keysym == stored_key or keysym == keysym_bind_pair(stored_key) {
+                result = fields[2] + "\t" + fields[3]
+                if len(fields) >= 5 {
+                    result = result + "\t" + fields[4]
+                }
+            }
+        }
+    }
+    return result
+}

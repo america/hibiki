@@ -1,0 +1,313 @@
+// hibiki: ウィンドウ管理ロジック（純粋 Kaze モジュール）
+
+// 横方向のタイル配置。count 個のウィンドウを out_w に均等分割し、
+// 端数を最後のウィンドウが吸収して右端まで埋める。
+tile_x(index: int, count: int, out_w: int) int {
+    if count <= 0 {
+        return 0
+    }
+    return (out_w * index) / count
+}
+
+tile_y(index: int, count: int, out_h: int) int {
+    if count <= 0 {
+        return 0
+    }
+    return 0
+}
+
+tile_w(index: int, count: int, out_w: int) int {
+    if count <= 0 {
+        return 0
+    }
+    end = (out_w * (index + 1)) / count
+    return end - tile_x(index, count, out_w)
+}
+
+tile_h(index: int, count: int, out_h: int) int {
+    if count <= 0 {
+        return 0
+    }
+    return out_h
+}
+
+// Alt 修飾キー付きのキー入力をアクションコードへ変換する。
+// 1: 終了, 2: フォーカス切替, 3: ウィンドウを閉じる, 4: 端末起動, 0: 素通し
+classify_key_action(mods: int, keysym: int) int {
+    if mods & 8 == 0 {
+        return 0
+    }
+    if keysym == 65307 {
+        return 1
+    }
+    if keysym == 65289 or keysym == 65470 {
+        return 2
+    }
+    if keysym == 113 or keysym == 81 {
+        return 3
+    }
+    if keysym == 65293 {
+        return 4
+    }
+    return 0
+}
+
+// 数字段 keysym（素の 1..0 と Shift 付き !@#$%^&*() の両方）を
+// ワークスペース番号 1..10 へ。該当なしは 0。
+workspace_of_keysym(keysym: int) int {
+    if keysym >= 49 and keysym <= 57 {
+        return keysym - 48
+    }
+    if keysym == 48 {
+        return 10
+    }
+    if keysym == 33 {
+        return 1
+    }
+    if keysym == 64 {
+        return 2
+    }
+    if keysym == 35 {
+        return 3
+    }
+    if keysym == 36 {
+        return 4
+    }
+    if keysym == 37 {
+        return 5
+    }
+    if keysym == 94 {
+        return 6
+    }
+    if keysym == 38 {
+        return 7
+    }
+    if keysym == 42 {
+        return 8
+    }
+    if keysym == 40 {
+        return 9
+    }
+    if keysym == 41 {
+        return 10
+    }
+    return 0
+}
+
+// Mod4 (WLR_MODIFIER_LOGO = 64) 付きキーをアクションコードへ。
+// 10: ワークスペース切替, 11: フォーカス中 view のワークスペース移動,
+// 12..15: フォーカス移動(左/下/上/右), 16..19: タイル並べ替え(左/下/上/右),
+// 20: フルスクリーン, 21: フローティング, 22: 閉じる, 23: 終了,
+// 24: 端末起動, 25: ランチャー起動,
+// 26: レイアウト切替, 27: スクラッチパッドへ退避, 28: スクラッチパッド表示,
+// 29: リサイズモード, 30: 設定再読み込み, 0: 素通し。
+// Alt (8) 併用は 0（既存 classify_key_action を優先させる）。
+classify_mod4_action(mods: int, keysym: int) int {
+    if mods & 64 == 0 {
+        return 0
+    }
+    if mods & 8 != 0 {
+        return 0
+    }
+    ws = workspace_of_keysym(keysym)
+    if mods & 1 != 0 {
+        if keysym == 95 or keysym == 45 {
+            return 27
+        }
+        if keysym == 67 or keysym == 99 {
+            return 30
+        }
+        if keysym == 81 {
+            return 22
+        }
+        if keysym == 69 {
+            return 23
+        }
+        if keysym == 72 {
+            return 16
+        }
+        if keysym == 74 {
+            return 17
+        }
+        if keysym == 75 {
+            return 18
+        }
+        if keysym == 76 {
+            return 19
+        }
+        if keysym == 65361 {
+            return 16
+        }
+        if keysym == 65364 {
+            return 17
+        }
+        if keysym == 65362 {
+            return 18
+        }
+        if keysym == 65363 {
+            return 19
+        }
+        if keysym == 32 {
+            return 21
+        }
+        if ws != 0 {
+            return 11
+        }
+        return 0
+    }
+    if keysym == 119 {
+        return 26
+    }
+    if keysym == 114 {
+        return 29
+    }
+    if keysym == 45 {
+        return 28
+    }
+    if keysym == 65293 {
+        return 24
+    }
+    if keysym == 100 {
+        return 25
+    }
+    if keysym == 104 or keysym == 65361 {
+        return 12
+    }
+    if keysym == 106 or keysym == 65364 {
+        return 13
+    }
+    if keysym == 107 or keysym == 65362 {
+        return 14
+    }
+    if keysym == 108 or keysym == 65363 {
+        return 15
+    }
+    if keysym == 102 {
+        return 20
+    }
+    if ws != 0 {
+        return 10
+    }
+    return 0
+}
+
+// フォーカス移動 (12..15) と並べ替え (16..19) のアクションコードから
+// 横方向の移動量 (-1/+1/0) を得る。j/k・下/上は 1 行レイアウトなので 0。
+move_delta(action: int) int {
+    if action == 12 or action == 16 {
+        return -1
+    }
+    if action == 15 or action == 19 {
+        return 1
+    }
+    return 0
+}
+
+// フォーカス移動先のタイル番号（端で折り返す）。count <= 0 は -1。
+focus_move_index(i: int, count: int, delta: int) int {
+    if count <= 0 {
+        return -1
+    }
+    j = (i + delta) % count
+    if j < 0 {
+        j = j + count
+    }
+    return j
+}
+
+// 並べ替え先のタイル番号（端は何もしないの意味で -1）。
+swap_move_index(i: int, count: int, delta: int) int {
+    if count <= 0 {
+        return -1
+    }
+    j = i + delta
+    if j < 0 or j >= count {
+        return -1
+    }
+    return j
+}
+
+// ドラッグ移動後の位置（クランプ無し）。
+move_drag_position(start: int, delta: int) int {
+    return start + delta
+}
+
+// ドラッグリサイズ後の幅/高さ（下限 1）。
+resize_drag_extent(start: int, delta: int) int {
+    extent = start + delta
+    if extent < 1 {
+        return 1
+    }
+    return extent
+}
+
+// ワークスペース 1..10 のタブ状態ビット（1 << (ws-1)）。
+layout_is_tabbed(bits: int, ws: int) bool {
+    if ws < 1 or ws > 10 {
+        return false
+    }
+    return (bits & (1 << (ws - 1))) != 0
+}
+
+layout_set_tabbed(bits: int, ws: int) int {
+    if ws < 1 or ws > 10 {
+        return bits
+    }
+    return bits | (1 << (ws - 1))
+}
+
+layout_set_default(bits: int, ws: int) int {
+    if ws < 1 or ws > 10 {
+        return bits
+    }
+    bit = 1 << (ws - 1)
+    if (bits & bit) != 0 {
+        return bits ^ bit
+    }
+    return bits
+}
+
+layout_toggle(bits: int, ws: int) int {
+    if layout_is_tabbed(bits, ws) {
+        return layout_set_default(bits, ws)
+    }
+    return layout_set_tabbed(bits, ws)
+}
+
+// スクラッチパッドの 90% 中央配置。
+scratchpad_w(uw: int) int {
+    return uw * 9 / 10
+}
+
+scratchpad_h(uh: int) int {
+    return uh * 9 / 10
+}
+
+scratchpad_x(ox: int, uw: int) int {
+    return ox + (uw - scratchpad_w(uw)) / 2
+}
+
+scratchpad_y(oy: int, uh: int) int {
+    return oy + (uh - scratchpad_h(uh)) / 2
+}
+
+// リサイズモードの伸縮量（h/Left=-10, l/Right=+10, j/Down=+10, k/Up=-10）。
+resize_delta_w(keysym: int) int {
+    if keysym == 104 or keysym == 65361 {
+        return -10
+    }
+    if keysym == 108 or keysym == 65363 {
+        return 10
+    }
+    return 0
+}
+
+resize_delta_h(keysym: int) int {
+    if keysym == 106 or keysym == 65364 {
+        return 10
+    }
+    if keysym == 107 or keysym == 65362 {
+        return -10
+    }
+    return 0
+}

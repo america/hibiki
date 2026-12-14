@@ -1,0 +1,491 @@
+// hibiki: wlr-layer-shell-unstable-v1 の配置・usable area・キーボードフォーカス。
+// 生成 protocol ヘッダは hibiki/ に同梱する（build.sh は wayland-scanner を呼ばない）。
+
+cinclude "wlr/types/wlr_layer_shell_v1.h"
+cinclude "wlr/types/wlr_scene.h"
+cinclude "wlr/util/box.h"
+
+extern wlr_layer_shell_v1_create(d: ptr, version: int) ptr
+extern wlr_layer_surface_v1_destroy(layer_surface: ptr)
+extern wlr_scene_tree_create(parent: ptr) ptr
+extern wlr_scene_layer_surface_v1_create(parent: ptr, layer_surface: ptr) ptr
+extern wlr_scene_layer_surface_v1_configure(scene_layer: ptr, full_area: ptr, usable_area: ptr)
+extern wlr_scene_node_reparent(node: ptr, parent: ptr)
+
+layers_head: ptr = null
+server_layer_shell: ptr = null
+layer_tree_bg: ptr = null
+layer_tree_bottom: ptr = null
+layer_tree_top: ptr = null
+layer_tree_overlay: ptr = null
+focused_layer: ptr = null
+usable_x: int = 0
+usable_y: int = 0
+usable_w: int = 0
+usable_h: int = 0
+li_layer_new_surface: ptr = null
+
+layer_off(n: int) int {
+    return record_off(n)
+}
+
+layer_ls(record: ptr) ptr {
+    return load_ptr(ptr_add(record, layer_off(0)))
+}
+
+layer_scene(record: ptr) ptr {
+    return load_ptr(ptr_add(record, layer_off(1)))
+}
+
+layer_state(record: ptr) ptr {
+    return layer_ls(record)
+}
+
+layer_surface_of(record: ptr) ptr {
+    return load_ptr(ptr_add(layer_ls(record), c_offsetof("struct wlr_layer_surface_v1", "surface")))
+}
+
+layer_is_mapped(record: ptr) bool {
+    surface = layer_surface_of(record)
+    if surface == null {
+        return false
+    }
+    return load_u8(ptr_add(surface, c_offsetof("struct wlr_surface", "mapped"))) != 0
+}
+
+layer_initialized(record: ptr) bool {
+    ls = layer_ls(record)
+    if ls == null {
+        return false
+    }
+    return load_u8(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "initialized"))) != 0
+}
+
+layer_current_layer(record: ptr) int {
+    return load_i32(ptr_add(layer_ls(record),
+        c_offsetof("struct wlr_layer_surface_v1", "current.layer")))
+}
+
+layer_interactivity(record: ptr) int {
+    return load_i32(ptr_add(layer_ls(record),
+        c_offsetof("struct wlr_layer_surface_v1", "current.keyboard_interactive")))
+}
+
+layer_kb_none() int {
+    return c_const("ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE")
+}
+
+layer_kb_exclusive() int {
+    return c_const("ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE")
+}
+
+layer_tree_for(layer_type: int) ptr {
+    if layer_type == c_const("ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND") {
+        return layer_tree_bg
+    }
+    if layer_type == c_const("ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM") {
+        return layer_tree_bottom
+    }
+    if layer_type == c_const("ZWLR_LAYER_SHELL_V1_LAYER_TOP") {
+        return layer_tree_top
+    }
+    return layer_tree_overlay
+}
+
+layer_tree_node(tree: ptr) ptr {
+    return ptr_add(tree, c_offsetof("struct wlr_scene_tree", "node"))
+}
+
+layer_cstr(p: ptr) str {
+    if p == null {
+        return "?"
+    }
+    c_setenv("HIBIKI_LAYER_NS", p, 1)
+    value = env("HIBIKI_LAYER_NS")
+    if value == "" {
+        return "?"
+    }
+    return value
+}
+
+layer_shell_init(scene_root: ptr) {
+    layers_head = c_calloc(1, c_sizeof("struct wl_list"))
+    wl_list_init(layers_head)
+    focused_layer = null
+    usable_x = 0
+    usable_y = 0
+    usable_w = 0
+    usable_h = 0
+    layer_tree_bg = wlr_scene_tree_create(scene_root)
+    layer_tree_bottom = wlr_scene_tree_create(scene_root)
+    views_tree = wlr_scene_tree_create(scene_root)
+    layer_tree_top = wlr_scene_tree_create(scene_root)
+    layer_tree_overlay = wlr_scene_tree_create(scene_root)
+}
+
+layer_shell_create_manager(display: ptr) {
+    server_layer_shell = wlr_layer_shell_v1_create(display, 4)
+    if server_layer_shell == null {
+        return
+    }
+    li_layer_new_surface = sig_add(ptr_add(server_layer_shell,
+        c_offsetof("struct wlr_layer_shell_v1", "events.new_surface")),
+        fn_ptr(layer_new_surface_handler), null)
+}
+
+layer_shell_output_ready() {
+    if usable_w <= 0 or usable_h <= 0 {
+        usable_x = 0
+        usable_y = 0
+        usable_w = output_width()
+        usable_h = output_height()
+    }
+}
+
+layer_shell_destroy_listeners() {
+    if server_layer_shell != null {
+        li_remove(li_layer_new_surface)
+        li_layer_new_surface = null
+    }
+}
+
+layer_new_surface_handler(li: ptr, data: ptr) {
+    ls = data
+    if ls == null {
+        return
+    }
+    if load_ptr(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "output"))) == null {
+        center = wlr_output_layout_get_center_output(server_output_layout)
+        store_ptr(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "output")), center)
+    }
+    layer_type = load_i32(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "pending.layer")))
+    scene_layer = wlr_scene_layer_surface_v1_create(layer_tree_for(layer_type), ls)
+    if scene_layer == null {
+        wlr_layer_surface_v1_destroy(ls)
+        return
+    }
+    record = c_calloc(1, layer_off(10))
+    if record == null {
+        return
+    }
+    store_ptr(ptr_add(record, layer_off(0)), ls)
+    store_ptr(ptr_add(record, layer_off(1)), scene_layer)
+    surface = load_ptr(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "surface")))
+    store_ptr(ptr_add(record, layer_off(2)), sig_add(ptr_add(surface,
+        c_offsetof("struct wlr_surface", "events.commit")), fn_ptr(layer_surface_commit_handler), record))
+    store_ptr(ptr_add(record, layer_off(3)), sig_add(ptr_add(surface,
+        c_offsetof("struct wlr_surface", "events.map")), fn_ptr(layer_surface_map_handler), record))
+    store_ptr(ptr_add(record, layer_off(4)), sig_add(ptr_add(surface,
+        c_offsetof("struct wlr_surface", "events.unmap")), fn_ptr(layer_surface_unmap_handler), record))
+    store_ptr(ptr_add(record, layer_off(5)), sig_add(ptr_add(ls,
+        c_offsetof("struct wlr_layer_surface_v1", "events.destroy")), fn_ptr(layer_destroy_handler), record))
+    wl_list_insert(load_ptr(ptr_add(layers_head, c_offsetof("struct wl_list", "prev"))), record)
+}
+
+layer_surface_commit_handler(li: ptr, data: ptr) {
+    record = li_owner(li)
+    if record == null or not layer_initialized(record) {
+        return
+    }
+    ls = layer_ls(record)
+    committed = load_i32(ptr_add(ls,
+        c_offsetof("struct wlr_layer_surface_v1", "current.committed")))
+    if committed == 0 {
+        return
+    }
+    if (committed & c_const("WLR_LAYER_SURFACE_V1_STATE_LAYER")) != 0 {
+        scene_layer = layer_scene(record)
+        if scene_layer != null {
+            tree = load_ptr(ptr_add(scene_layer,
+                c_offsetof("struct wlr_scene_layer_surface_v1", "tree")))
+            if tree != null {
+                node = layer_tree_node(tree)
+                parent = layer_tree_for(layer_current_layer(record))
+                if parent != null {
+                    wlr_scene_node_reparent(node, layer_tree_node(parent))
+                }
+            }
+        }
+    }
+    arrange_layers()
+}
+
+layer_surface_map_handler(li: ptr, data: ptr) {
+    arrange_layers()
+}
+
+layer_surface_unmap_handler(li: ptr, data: ptr) {
+    record = li_owner(li)
+    if focused_layer == record {
+        layer_focus(null)
+    }
+    arrange_layers()
+}
+
+layer_destroy_handler(li: ptr, data: ptr) {
+    record = li_owner(li)
+    if focused_layer == record {
+        layer_focus(null)
+    }
+    li_remove(load_ptr(ptr_add(record, layer_off(2))))
+    li_remove(load_ptr(ptr_add(record, layer_off(3))))
+    li_remove(load_ptr(ptr_add(record, layer_off(4))))
+    li_remove(li)
+    wl_list_remove(record)
+    c_free(record)
+    arrange_layers()
+}
+
+layer_configure_pass_for(target_out: ptr, full_area: ptr, usable_area: ptr, exclusive: int) {
+    layer_type = c_const("ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY")
+    while layer_type >= 0 {
+        record = list_next(layers_head)
+        while record != layers_head {
+            if layer_current_layer(record) == layer_type and layer_initialized(record) {
+                ls = layer_ls(record)
+                ls_out = load_ptr(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "output")))
+                if target_out == null or ls_out == target_out {
+                    zone = load_i32(ptr_add(ls,
+                        c_offsetof("struct wlr_layer_surface_v1", "current.exclusive_zone")))
+                    is_exclusive = 0
+                    if zone > 0 {
+                        is_exclusive = 1
+                    }
+                    if is_exclusive == exclusive {
+                        scene_layer = layer_scene(record)
+                        if scene_layer != null {
+                            wlr_scene_layer_surface_v1_configure(scene_layer, full_area, usable_area)
+                            tree = load_ptr(ptr_add(scene_layer,
+                                c_offsetof("struct wlr_scene_layer_surface_v1", "tree")))
+                            node = null
+                            if tree != null {
+                                node = layer_tree_node(tree)
+                            }
+                            if node != null and wlr_scene_node_coords(node, coords_scratch,
+                                    ptr_add(coords_scratch, c_sizeof("int"))) {
+                                store_i32(ptr_add(record, layer_off(6)), load_i32(coords_scratch))
+                                store_i32(ptr_add(record, layer_off(7)),
+                                    load_i32(ptr_add(coords_scratch, c_sizeof("int"))))
+                                store_i32(ptr_add(record, layer_off(8)), load_i32(ptr_add(ls,
+                                    c_offsetof("struct wlr_layer_surface_v1", "current.actual_width"))))
+                                store_i32(ptr_add(record, layer_off(9)), load_i32(ptr_add(ls,
+                                    c_offsetof("struct wlr_layer_surface_v1", "current.actual_height"))))
+                            }
+                        }
+                    }
+                }
+            }
+            record = list_next(record)
+        }
+        layer_type = layer_type - 1
+    }
+}
+
+arrange_layers() {
+    if layers_head == null {
+        return
+    }
+    full_area = c_calloc(1, c_sizeof("struct wlr_box"))
+    usable_area = c_calloc(1, c_sizeof("struct wlr_box"))
+    if full_area == null or usable_area == null {
+        return
+    }
+    has_outputs = false
+    if outputs_head != null and list_next(outputs_head) != outputs_head {
+        has_outputs = true
+    }
+    if has_outputs {
+        rec = list_next(outputs_head)
+        while rec != outputs_head {
+            wlr_out = load_ptr(ptr_add(rec, output_off(0)))
+            if wlr_out != null and server_output_layout != null {
+                wlr_output_layout_get_box(server_output_layout, wlr_out, full_area)
+                ox = load_i32(ptr_add(full_area, c_offsetof("struct wlr_box", "x")))
+                oy = load_i32(ptr_add(full_area, c_offsetof("struct wlr_box", "y")))
+                ow = load_i32(ptr_add(full_area, c_offsetof("struct wlr_box", "width")))
+                oh = load_i32(ptr_add(full_area, c_offsetof("struct wlr_box", "height")))
+                if ow > 0 and oh > 0 {
+                    store_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "x")), ox)
+                    store_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "y")), oy)
+                    store_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "width")), ow)
+                    store_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "height")), oh)
+                    layer_configure_pass_for(wlr_out, full_area, usable_area, 1)
+                    layer_configure_pass_for(wlr_out, full_area, usable_area, 0)
+                    store_i32(ptr_add(rec, output_off(3)), load_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "x"))))
+                    store_i32(ptr_add(rec, output_off(4)), load_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "y"))))
+                    store_i32(ptr_add(rec, output_off(5)), load_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "width"))))
+                    store_i32(ptr_add(rec, output_off(6)), load_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "height"))))
+                }
+            }
+            rec = list_next(rec)
+        }
+        old_x = usable_x
+        old_y = usable_y
+        old_w = usable_w
+        old_h = usable_h
+        multi_output_sync_usable(current_ws)
+        if usable_x != old_x or usable_y != old_y or usable_w != old_w or usable_h != old_h {
+            retile()
+        }
+    } else {
+        w = output_width()
+        h = output_height()
+        if w <= 0 {
+            w = 1280
+        }
+        if h <= 0 {
+            h = 720
+        }
+        store_i32(ptr_add(full_area, c_offsetof("struct wlr_box", "x")), 0)
+        store_i32(ptr_add(full_area, c_offsetof("struct wlr_box", "y")), 0)
+        store_i32(ptr_add(full_area, c_offsetof("struct wlr_box", "width")), w)
+        store_i32(ptr_add(full_area, c_offsetof("struct wlr_box", "height")), h)
+        store_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "x")), 0)
+        store_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "y")), 0)
+        store_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "width")), w)
+        store_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "height")), h)
+
+        layer_configure_pass_for(null, full_area, usable_area, 1)
+        layer_configure_pass_for(null, full_area, usable_area, 0)
+
+        nx = load_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "x")))
+        ny = load_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "y")))
+        nw = load_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "width")))
+        nh = load_i32(ptr_add(usable_area, c_offsetof("struct wlr_box", "height")))
+        if nx != usable_x or ny != usable_y or nw != usable_w or nh != usable_h {
+            usable_x = nx
+            usable_y = ny
+            usable_w = nw
+            usable_h = nh
+            retile()
+        }
+    }
+
+    topmost = null
+    layer_type = c_const("ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY")
+    while layer_type >= c_const("ZWLR_LAYER_SHELL_V1_LAYER_TOP") {
+        record = list_prev(layers_head)
+        while record != layers_head {
+            if layer_current_layer(record) == layer_type and layer_is_mapped(record) {
+                if layer_interactivity(record) == c_const("ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE") {
+                    topmost = record
+                    break
+                }
+            }
+            record = list_prev(record)
+        }
+        if topmost != null {
+            break
+        }
+        layer_type = layer_type - 1
+    }
+    if topmost != null {
+        // すでに EXCLUSIVE レイヤー（例: 別モニタの slurp オーバーレイ）にフォーカス中なら奪わない
+        keep_cur = false
+        if focused_layer != null and layer_is_mapped(focused_layer) {
+            if layer_interactivity(focused_layer) == c_const("ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE") {
+                keep_cur = true
+            }
+        }
+        if not keep_cur {
+            layer_focus(topmost)
+        }
+    } else if focused_layer != null {
+        if layer_interactivity(focused_layer) != c_const("ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE") {
+            layer_focus(null)
+        }
+    }
+
+    c_free(full_area)
+    c_free(usable_area)
+}
+
+layer_at(cx: float, cy: float) ptr {
+    if layers_head == null {
+        return null
+    }
+    layer_type = c_const("ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY")
+    while layer_type >= 0 {
+        record = list_prev(layers_head)
+        while record != layers_head {
+            if layer_current_layer(record) == layer_type and layer_is_mapped(record) {
+                x = to_float(load_i32(ptr_add(record, layer_off(6))))
+                y = to_float(load_i32(ptr_add(record, layer_off(7))))
+                w = to_float(load_i32(ptr_add(record, layer_off(8))))
+                h = to_float(load_i32(ptr_add(record, layer_off(9))))
+                if cx >= x and cx < x + w and cy >= y and cy < y + h {
+                    return record
+                }
+            }
+            record = list_prev(record)
+        }
+        layer_type = layer_type - 1
+    }
+    return null
+}
+
+layer_enter_surface(record: ptr) {
+    surface = layer_surface_of(record)
+    if surface == null {
+        return
+    }
+    seat_enter_surface(surface)
+    ti_relay_focus(surface)
+}
+
+layer_focus(layer_record: ptr) {
+    if layer_record == null {
+        if focused_layer == null {
+            return
+        }
+        focused_layer = null
+        surface = null
+        if focused_view != 0 {
+            view = find_view(focused_view)
+            if view != null and view_mapped(view) {
+                surface = view_surface(view)
+            }
+        }
+        if surface != null {
+            seat_enter_surface(surface)
+        }
+        ti_relay_focus(surface)
+        print("hibiki: layer-focus none")
+        c_fflush(null)
+        return
+    }
+    if focused_layer == layer_record {
+        return
+    }
+    layer_enter_surface(layer_record)
+    focused_layer = layer_record
+    ls = layer_ls(layer_record)
+    namespace = null
+    if ls != null {
+        namespace = load_ptr(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "namespace")))
+    }
+    print("hibiki: layer-focus " + layer_cstr(namespace))
+    c_fflush(null)
+}
+
+hibiki_usable_x() int {
+    return usable_x
+}
+
+hibiki_usable_y() int {
+    return usable_y
+}
+
+hibiki_usable_width() int {
+    if usable_w > 0 {
+        return usable_w
+    }
+    return hibiki_output_width()
+}
+
+hibiki_usable_height() int {
+    if usable_h > 0 {
+        return usable_h
+    }
+    return hibiki_output_height()
+}

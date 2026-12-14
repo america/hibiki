@@ -1,0 +1,1143 @@
+// hibiki: マルチモニタ出力配置・ワークスペース出力割当・virtual-keyboard-v1（fcitx5 IME 用）
+
+cinclude "wlr/types/wlr_virtual_keyboard_v1.h"
+cinclude "wlr/types/wlr_output.h"
+cinclude "wlr/types/wlr_output_layout.h"
+cinclude "wlr/types/wlr_data_control_v1.h"
+cinclude "wlr/types/wlr_primary_selection_v1.h"
+cinclude "wlr/types/wlr_primary_selection.h"
+cinclude "wlr/types/wlr_data_device.h"
+cinclude "wlr/types/wlr_xdg_decoration_v1.h"
+cinclude "wlr/types/wlr_server_decoration.h"
+cinclude "wlr/backend/libinput.h"
+cinclude "libinput.h"
+
+extern wlr_virtual_keyboard_manager_v1_create(d: ptr) ptr
+extern wlr_output_layout_add(layout: ptr, output: ptr, lx: int, ly: int) ptr
+extern wlr_output_state_set_custom_mode(state: ptr, width: int, height: int, refresh: int)
+extern wlr_data_control_manager_v1_create(d: ptr) ptr
+extern wlr_primary_selection_v1_device_manager_create(d: ptr) ptr
+extern wlr_seat_set_selection(seat: ptr, source: ptr, serial: int)
+extern wlr_seat_set_primary_selection(seat: ptr, source: ptr, serial: int)
+extern wlr_xdg_decoration_manager_v1_create(d: ptr) ptr
+extern wlr_xdg_toplevel_decoration_v1_set_mode(deco: ptr, mode: int) int
+extern wlr_server_decoration_manager_create(d: ptr) ptr
+extern wlr_server_decoration_manager_set_default_mode(mgr: ptr, mode: int)
+extern wlr_xdg_surface_try_from_wlr_surface(surface: ptr) ptr
+extern wlr_xdg_surface_schedule_configure(surface: ptr) int
+extern wlr_xdg_toplevel_set_fullscreen(toplevel: ptr, fullscreen: bool) int
+extern wlr_xdg_toplevel_set_tiled(toplevel: ptr, tiled_edges: int) int
+extern wlr_scene_rect_create(parent: ptr, width: int, height: int, color: ptr) ptr
+extern wlr_scene_rect_set_size(rect: ptr, width: int, height: int)
+extern wlr_input_device_is_libinput(device: ptr) bool
+extern wlr_libinput_get_device_handle(device: ptr) ptr
+extern libinput_device_config_accel_set_profile(dev: ptr, profile: int) int
+extern libinput_device_config_accel_set_speed(dev: ptr, speed: float) int
+extern wlr_scene_subsurface_tree_create(parent: ptr, surface: ptr) ptr
+extern wlr_input_popup_surface_v2_send_text_input_rectangle(popup: ptr, sbox: ptr)
+
+server_vkb_mgr: ptr = null
+li_vkb_new: ptr = null
+server_data_control_mgr: ptr = null
+server_primary_sel_mgr: ptr = null
+server_xdg_deco_mgr: ptr = null
+li_xdg_deco_new: ptr = null
+li_xdg_popup_new: ptr = null
+li_req_selection: ptr = null
+li_req_primary_selection: ptr = null
+border_tree: ptr = null
+border_top: ptr = null
+border_bottom: ptr = null
+border_left: ptr = null
+border_right: ptr = null
+li_im_new_popup: ptr = null
+im_popups_head: ptr = null
+im_popup_box_scratch: ptr = null
+
+// ---- クリップボード・装飾・入力・カーソル拡張 ----
+
+xdg_deco_apply_if_ready(rec: ptr) {
+    if rec == null {
+        return
+    }
+    deco = load_ptr(ptr_add(rec, record_off(0)))
+    if deco == null {
+        return
+    }
+    toplevel = load_ptr(ptr_add(deco, c_offsetof("struct wlr_xdg_toplevel_decoration_v1", "toplevel")))
+    if toplevel == null {
+        return
+    }
+    base = load_ptr(ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "base")))
+    if base == null {
+        return
+    }
+    if load_u8(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "initialized"))) != 0 {
+        wlr_xdg_toplevel_decoration_v1_set_mode(deco, c_const("WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE"))
+        client = load_ptr(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "client")))
+        if client != null {
+            shell = load_ptr(ptr_add(client, c_offsetof("struct wlr_xdg_client", "shell")))
+            if shell != null and load_i32(ptr_add(shell, c_offsetof("struct wlr_xdg_shell", "version"))) >= 2 {
+                wlr_xdg_toplevel_set_tiled(toplevel, 15)
+            }
+        }
+        store_i32(ptr_add(rec, record_off(4)), 1)
+    }
+}
+
+xdg_deco_request_mode_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    xdg_deco_apply_if_ready(rec)
+}
+
+xdg_deco_surface_commit_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null {
+        return
+    }
+    if load_i32(ptr_add(rec, record_off(4))) == 0 {
+        xdg_deco_apply_if_ready(rec)
+    }
+    // ジオメトリ更新時に負座標 CSD クリップを再同期する
+    deco = load_ptr(ptr_add(rec, record_off(0)))
+    if deco != null {
+        tl = load_ptr(ptr_add(deco, c_offsetof("struct wlr_xdg_toplevel_decoration_v1", "toplevel")))
+        if tl != null and views_head != null {
+            v = list_next(views_head)
+            while v != views_head {
+                if view_type_of(v) == 0 and toplevel_of(v) == tl {
+                    fx_apply_view(v)
+                    break
+                }
+                v = list_next(v)
+            }
+        }
+    }
+}
+
+xdg_deco_destroy_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null {
+        return
+    }
+    li_remove(load_ptr(ptr_add(rec, record_off(1))))
+    li_remove(load_ptr(ptr_add(rec, record_off(3))))
+    li_remove(li)
+    c_free(rec)
+}
+
+xdg_deco_new_handler(li: ptr, data: ptr) {
+    deco = data
+    if deco == null {
+        return
+    }
+    rec = c_calloc(1, record_off(5))
+    if rec == null {
+        return
+    }
+    store_ptr(ptr_add(rec, record_off(0)), deco)
+    store_ptr(ptr_add(rec, record_off(1)), sig_add(
+        ptr_add(deco, c_offsetof("struct wlr_xdg_toplevel_decoration_v1", "events.request_mode")),
+        fn_ptr(xdg_deco_request_mode_handler), rec
+    ))
+    store_ptr(ptr_add(rec, record_off(2)), sig_add(
+        ptr_add(deco, c_offsetof("struct wlr_xdg_toplevel_decoration_v1", "events.destroy")),
+        fn_ptr(xdg_deco_destroy_handler), rec
+    ))
+    toplevel = load_ptr(ptr_add(deco, c_offsetof("struct wlr_xdg_toplevel_decoration_v1", "toplevel")))
+    if toplevel != null {
+        base = load_ptr(ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "base")))
+        if base != null {
+            surf = load_ptr(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "surface")))
+            if surf != null {
+                store_ptr(ptr_add(rec, record_off(3)), sig_add(
+                    ptr_add(surf, c_offsetof("struct wlr_surface", "events.commit")),
+                    fn_ptr(xdg_deco_surface_commit_handler), rec
+                ))
+            }
+        }
+    }
+    store_i32(ptr_add(rec, record_off(4)), 0)
+    xdg_deco_apply_if_ready(rec)
+}
+
+seat_request_selection_handler(li: ptr, data: ptr) {
+    ev = data
+    if ev == null or server_seat == null {
+        return
+    }
+    src = load_ptr(ptr_add(ev, c_offsetof("struct wlr_seat_request_set_selection_event", "source")))
+    serial = load_i32(ptr_add(ev, c_offsetof("struct wlr_seat_request_set_selection_event", "serial")))
+    wlr_seat_set_selection(server_seat, src, serial)
+}
+
+seat_request_primary_selection_handler(li: ptr, data: ptr) {
+    ev = data
+    if ev == null or server_seat == null {
+        return
+    }
+    src = load_ptr(ptr_add(ev, c_offsetof("struct wlr_seat_request_set_primary_selection_event", "source")))
+    serial = load_i32(ptr_add(ev, c_offsetof("struct wlr_seat_request_set_primary_selection_event", "serial")))
+    wlr_seat_set_primary_selection(server_seat, src, serial)
+}
+
+xdg_popup_commit_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null {
+        return
+    }
+    popup = load_ptr(ptr_add(rec, record_off(0)))
+    if popup == null {
+        return
+    }
+    base = load_ptr(ptr_add(popup, c_offsetof("struct wlr_xdg_popup", "base")))
+    if base == null {
+        return
+    }
+    if load_u8(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "initial_commit"))) != 0 {
+        wlr_xdg_surface_schedule_configure(base)
+    }
+}
+
+xdg_popup_destroy_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null {
+        return
+    }
+    li_remove(load_ptr(ptr_add(rec, record_off(1))))
+    li_remove(li)
+    c_free(rec)
+}
+
+xdg_popup_new_handler(li: ptr, data: ptr) {
+    popup = data
+    if popup == null {
+        return
+    }
+    parent_surface = load_ptr(ptr_add(popup, c_offsetof("struct wlr_xdg_popup", "parent")))
+    parent_tree = layer_tree_overlay
+    if parent_surface != null {
+        parent_xdg = wlr_xdg_surface_try_from_wlr_surface(parent_surface)
+        if parent_xdg != null {
+            pdata = load_ptr(ptr_add(parent_xdg, c_offsetof("struct wlr_xdg_surface", "data")))
+            if pdata != null {
+                parent_tree = pdata
+            }
+        }
+    }
+    base = load_ptr(ptr_add(popup, c_offsetof("struct wlr_xdg_popup", "base")))
+    if base == null or parent_tree == null {
+        return
+    }
+    scene_tree = wlr_scene_xdg_surface_create(parent_tree, base)
+    if scene_tree != null {
+        store_ptr(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "data")), scene_tree)
+    }
+    surface = load_ptr(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "surface")))
+    rec = c_calloc(1, record_off(3))
+    if rec != null and surface != null {
+        store_ptr(ptr_add(rec, record_off(0)), popup)
+        store_ptr(ptr_add(rec, record_off(1)), sig_add(
+            ptr_add(surface, c_offsetof("struct wlr_surface", "events.commit")),
+            fn_ptr(xdg_popup_commit_handler), rec
+        ))
+        store_ptr(ptr_add(rec, record_off(2)), sig_add(
+            ptr_add(popup, c_offsetof("struct wlr_xdg_popup", "events.destroy")),
+            fn_ptr(xdg_popup_destroy_handler), rec
+        ))
+    }
+}
+
+toplevel_req_fullscreen_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null {
+        return
+    }
+    view = load_ptr(ptr_add(rec, record_off(0)))
+    toplevel = load_ptr(ptr_add(rec, record_off(1)))
+    if view == null or toplevel == null {
+        return
+    }
+    base = load_ptr(ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "base")))
+    if base == null or load_u8(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "initialized"))) == 0 {
+        return
+    }
+    req_fs = load_u8(ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "requested.fullscreen"))) != 0
+    wlr_xdg_toplevel_set_fullscreen(toplevel, req_fs)
+    hibiki_set_fullscreen(view_id_of(view), req_fs)
+    retile()
+}
+
+toplevel_req_maximize_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null {
+        return
+    }
+    toplevel = load_ptr(ptr_add(rec, record_off(1)))
+    if toplevel == null {
+        return
+    }
+    base = load_ptr(ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "base")))
+    if base != null and load_u8(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "initialized"))) != 0 {
+        wlr_xdg_surface_schedule_configure(base)
+    }
+}
+
+toplevel_ext_destroy_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null {
+        return
+    }
+    li_remove(load_ptr(ptr_add(rec, record_off(2))))
+    li_remove(load_ptr(ptr_add(rec, record_off(3))))
+    li_remove(li)
+    c_free(rec)
+}
+
+desktop_ext_attach_toplevel(view: ptr, toplevel: ptr) {
+    if view == null or toplevel == null {
+        return
+    }
+    rec = c_calloc(1, record_off(5))
+    if rec == null {
+        return
+    }
+    store_ptr(ptr_add(rec, record_off(0)), view)
+    store_ptr(ptr_add(rec, record_off(1)), toplevel)
+    store_ptr(ptr_add(rec, record_off(2)), sig_add(
+        ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "events.request_fullscreen")),
+        fn_ptr(toplevel_req_fullscreen_handler), rec
+    ))
+    store_ptr(ptr_add(rec, record_off(3)), sig_add(
+        ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "events.request_maximize")),
+        fn_ptr(toplevel_req_maximize_handler), rec
+    ))
+    store_ptr(ptr_add(rec, record_off(4)), sig_add(
+        ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "events.destroy")),
+        fn_ptr(toplevel_ext_destroy_handler), rec
+    ))
+}
+
+desktop_ext_init(display: ptr, seat: ptr) {
+    if views_tree != null {
+        border_tree = wlr_scene_tree_create(views_tree)
+        if border_tree != null {
+            col = c_calloc(4, c_sizeof("float"))
+            if col != null {
+                // #7aa2caff (フォーカス枠配色)
+                store_i32(ptr_add(col, 0), 1056226410)
+                store_i32(ptr_add(col, 4), 1059229532)
+                store_i32(ptr_add(col, 8), 1061863555)
+                store_i32(ptr_add(col, 12), 1065353216)
+                border_top = wlr_scene_rect_create(border_tree, 0, 0, col)
+                border_bottom = wlr_scene_rect_create(border_tree, 0, 0, col)
+                border_left = wlr_scene_rect_create(border_tree, 0, 0, col)
+                border_right = wlr_scene_rect_create(border_tree, 0, 0, col)
+                c_free(col)
+            }
+            wlr_scene_node_set_enabled(ptr_add(border_tree, c_offsetof("struct wlr_scene_tree", "node")), false)
+        }
+    }
+    if server_xdg_shell != null {
+        li_xdg_popup_new = sig_add(
+            ptr_add(server_xdg_shell, c_offsetof("struct wlr_xdg_shell", "events.new_popup")),
+            fn_ptr(xdg_popup_new_handler),
+            null
+        )
+    }
+    if display != null {
+        server_data_control_mgr = wlr_data_control_manager_v1_create(display)
+        server_primary_sel_mgr = wlr_primary_selection_v1_device_manager_create(display)
+        server_xdg_deco_mgr = wlr_xdg_decoration_manager_v1_create(display)
+        if server_xdg_deco_mgr != null {
+            li_xdg_deco_new = sig_add(
+                ptr_add(server_xdg_deco_mgr, c_offsetof("struct wlr_xdg_decoration_manager_v1", "events.new_toplevel_decoration")),
+                fn_ptr(xdg_deco_new_handler),
+                null
+            )
+        }
+        srv_deco = wlr_server_decoration_manager_create(display)
+        if srv_deco != null {
+            wlr_server_decoration_manager_set_default_mode(srv_deco, c_const("WLR_SERVER_DECORATION_MANAGER_MODE_SERVER"))
+        }
+    }
+    if seat != null {
+        li_req_selection = sig_add(
+            ptr_add(seat, c_offsetof("struct wlr_seat", "events.request_set_selection")),
+            fn_ptr(seat_request_selection_handler),
+            null
+        )
+        li_req_primary_selection = sig_add(
+            ptr_add(seat, c_offsetof("struct wlr_seat", "events.request_set_primary_selection")),
+            fn_ptr(seat_request_primary_selection_handler),
+            null
+        )
+    }
+}
+
+desktop_ext_destroy_listeners() {
+    im_popup_detach()
+    if li_xdg_popup_new != null {
+        li_remove(li_xdg_popup_new)
+        li_xdg_popup_new = null
+    }
+    if li_xdg_deco_new != null {
+        li_remove(li_xdg_deco_new)
+        li_xdg_deco_new = null
+    }
+    if li_req_selection != null {
+        li_remove(li_req_selection)
+        li_req_selection = null
+    }
+    if li_req_primary_selection != null {
+        li_remove(li_req_primary_selection)
+        li_req_primary_selection = null
+    }
+    server_xdg_deco_mgr = null
+    server_data_control_mgr = null
+    server_primary_sel_mgr = null
+}
+
+desktop_ext_cursor_size() int {
+    s = trim(env("XCURSOR_SIZE"))
+    if s != "" and str_is_digits(s) and len(s) <= 3 {
+        v = to_int(s)
+        if v >= 8 and v <= 128 {
+            return v
+        }
+    }
+    return 24
+}
+
+desktop_ext_gap_env(name: str) int {
+    s = trim(env(name))
+    if s != "" and str_is_digits(s) and len(s) <= 3 {
+        v = to_int(s)
+        if v >= 0 and v <= 64 {
+            return v
+        }
+    }
+    return 0
+}
+
+desktop_ext_update_focus_border() {
+    if border_tree == null or border_top == null or border_bottom == null or border_left == null or border_right == null {
+        return
+    }
+    bnode = ptr_add(border_tree, c_offsetof("struct wlr_scene_tree", "node"))
+    if focused_view == 0 {
+        wlr_scene_node_set_enabled(bnode, false)
+        return
+    }
+    view = find_view(focused_view)
+    if view == null or not view_mapped(view) or view_fullscreen_of(view) or view_scratch_of(view) == 1 {
+        wlr_scene_node_set_enabled(bnode, false)
+        return
+    }
+    if not multi_output_ws_is_visible(view_ws_of(view)) {
+        wlr_scene_node_set_enabled(bnode, false)
+        return
+    }
+    vx = load_i32(ptr_add(view, view_off(5)))
+    vy = load_i32(ptr_add(view, view_off(6)))
+    vw = load_i32(ptr_add(view, view_off(7)))
+    vh = load_i32(ptr_add(view, view_off(8)))
+    if vw <= 0 or vh <= 0 {
+        wlr_scene_node_set_enabled(bnode, false)
+        return
+    }
+    bw = 2
+    wlr_scene_rect_set_size(border_top, vw + bw * 2, bw)
+    wlr_scene_node_set_position(ptr_add(border_top, c_offsetof("struct wlr_scene_rect", "node")), vx - bw, vy - bw)
+    wlr_scene_rect_set_size(border_bottom, vw + bw * 2, bw)
+    wlr_scene_node_set_position(ptr_add(border_bottom, c_offsetof("struct wlr_scene_rect", "node")), vx - bw, vy + vh)
+    wlr_scene_rect_set_size(border_left, bw, vh)
+    wlr_scene_node_set_position(ptr_add(border_left, c_offsetof("struct wlr_scene_rect", "node")), vx - bw, vy)
+    wlr_scene_rect_set_size(border_right, bw, vh)
+    wlr_scene_node_set_position(ptr_add(border_right, c_offsetof("struct wlr_scene_rect", "node")), vx + vw, vy)
+    wlr_scene_node_set_enabled(bnode, true)
+    wlr_scene_node_raise_to_top(bnode)
+}
+
+parse_signed_decimal(s: str) float {
+    t = trim(s)
+    if t == "" {
+        return 0.0
+    }
+    neg = false
+    i = 0
+    if char_at(t, 0) == "-" {
+        neg = true
+        i = 1
+    } else if char_at(t, 0) == "+" {
+        i = 1
+    }
+    int_part = 0
+    frac_part = 0
+    frac_div = 1.0
+    in_frac = false
+    while i < len(t) {
+        c = char_at(t, i)
+        if c == "." and not in_frac {
+            in_frac = true
+        } else {
+            d = str_find_char("0123456789", c, 0)
+            if d < 0 {
+                break
+            }
+            if in_frac {
+                frac_part = frac_part * 10 + d
+                frac_div = frac_div * 10.0
+            } else {
+                int_part = int_part * 10 + d
+            }
+        }
+        i = i + 1
+    }
+    res = to_float(int_part) + to_float(frac_part) / frac_div
+    if neg {
+        return 0.0 - res
+    }
+    return res
+}
+
+desktop_ext_configure_pointer(device: ptr) {
+    if device == null {
+        return
+    }
+    if not wlr_input_device_is_libinput(device) {
+        return
+    }
+    li_dev = wlr_libinput_get_device_handle(device)
+    if li_dev == null {
+        return
+    }
+    prof = trim(env("HIBIKI_POINTER_ACCEL_PROFILE"))
+    if prof == "flat" {
+        libinput_device_config_accel_set_profile(li_dev, c_const("LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT"))
+    }
+    accel_s = trim(env("HIBIKI_POINTER_ACCEL"))
+    if accel_s != "" {
+        speed = parse_signed_decimal(accel_s)
+        if speed >= -1.0 and speed <= 1.0 {
+            libinput_device_config_accel_set_speed(li_dev, speed)
+        }
+    }
+}
+
+// ---- virtual-keyboard-v1（fcitx5 / kanade 日本語入力） ----
+
+vkb_init(display: ptr) {
+    server_vkb_mgr = wlr_virtual_keyboard_manager_v1_create(display)
+    if server_vkb_mgr != null {
+        li_vkb_new = sig_add(
+            ptr_add(server_vkb_mgr, c_offsetof("struct wlr_virtual_keyboard_manager_v1", "events.new_virtual_keyboard")),
+            fn_ptr(vkb_new_handler),
+            null
+        )
+    }
+}
+
+vkb_destroy_listeners() {
+    if server_vkb_mgr != null {
+        li_remove(li_vkb_new)
+        li_vkb_new = null
+        server_vkb_mgr = null
+    }
+}
+
+vkb_key_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null or server_seat == null {
+        return
+    }
+    wlr_kb = load_ptr(ptr_add(rec, keyboard_off(0)))
+    event = data
+    if wlr_kb == null or event == null {
+        return
+    }
+    // 仮想キーボードからのキーは IME grab へ戻さず直接クライアントへ送る
+    wlr_seat_set_keyboard(server_seat, wlr_kb)
+    wlr_seat_keyboard_notify_key(
+        server_seat,
+        load_i32(ptr_add(event, c_offsetof("struct wlr_keyboard_key_event", "time_msec"))),
+        load_i32(ptr_add(event, c_offsetof("struct wlr_keyboard_key_event", "keycode"))),
+        load_i32(ptr_add(event, c_offsetof("struct wlr_keyboard_key_event", "state")))
+    )
+}
+
+vkb_modifiers_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null or server_seat == null {
+        return
+    }
+    wlr_kb = load_ptr(ptr_add(rec, keyboard_off(0)))
+    if wlr_kb == null {
+        return
+    }
+    wlr_seat_set_keyboard(server_seat, wlr_kb)
+    wlr_seat_keyboard_notify_modifiers(
+        server_seat,
+        ptr_add(wlr_kb, c_offsetof("struct wlr_keyboard", "modifiers"))
+    )
+}
+
+vkb_destroy_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null {
+        return
+    }
+    li_remove(load_ptr(ptr_add(rec, keyboard_off(1))))
+    li_remove(load_ptr(ptr_add(rec, keyboard_off(2))))
+    li_remove(load_ptr(ptr_add(rec, keyboard_off(3))))
+    c_free(rec)
+}
+
+vkb_new_handler(li: ptr, data: ptr) {
+    vkb = data
+    if vkb == null {
+        return
+    }
+    wlr_kb = ptr_add(vkb, c_offsetof("struct wlr_virtual_keyboard_v1", "keyboard"))
+    base_dev = ptr_add(wlr_kb, c_offsetof("struct wlr_keyboard", "base"))
+    rec = c_calloc(1, keyboard_off(4))
+    if rec == null {
+        return
+    }
+    store_ptr(ptr_add(rec, keyboard_off(0)), wlr_kb)
+    store_ptr(ptr_add(rec, keyboard_off(1)), sig_add(
+        ptr_add(wlr_kb, c_offsetof("struct wlr_keyboard", "events.key")),
+        fn_ptr(vkb_key_handler), rec
+    ))
+    store_ptr(ptr_add(rec, keyboard_off(2)), sig_add(
+        ptr_add(wlr_kb, c_offsetof("struct wlr_keyboard", "events.modifiers")),
+        fn_ptr(vkb_modifiers_handler), rec
+    ))
+    store_ptr(ptr_add(rec, keyboard_off(3)), sig_add(
+        ptr_add(base_dev, c_offsetof("struct wlr_input_device", "events.destroy")),
+        fn_ptr(vkb_destroy_handler), rec
+    ))
+}
+
+// ---- マルチモニタ出力設定・出力検索 ----
+
+multi_output_name(wlr_output: ptr) str {
+    if wlr_output == null {
+        return ""
+    }
+    np = load_ptr(ptr_add(wlr_output, c_offsetof("struct wlr_output", "name")))
+    if np == null {
+        return ""
+    }
+    return layer_cstr(np)
+}
+
+multi_output_find_cfg_line(name: str) str {
+    if config_outputs == "" or name == "" {
+        return ""
+    }
+    found = ""
+    for line in split(config_outputs, "\n") {
+        if line != "" {
+            cols = split(line, "\t")
+            if len(cols) >= 7 {
+                if cols[0] == name or cols[0] == "*" {
+                    found = line
+                }
+            }
+        }
+    }
+    return found
+}
+
+multi_output_find_mode(wlr_output: ptr, rw: int, rh: int) ptr {
+    modes_head = ptr_add(wlr_output, c_offsetof("struct wlr_output", "modes"))
+    link_off = c_offsetof("struct wlr_output_mode", "link")
+    w_off = c_offsetof("struct wlr_output_mode", "width")
+    h_off = c_offsetof("struct wlr_output_mode", "height")
+    r_off = c_offsetof("struct wlr_output_mode", "refresh")
+    best = null
+    best_refresh = -1
+    cur = load_ptr(ptr_add(modes_head, c_offsetof("struct wl_list", "next")))
+    while cur != null and cur != modes_head {
+        mode = ptr_add(cur, 0 - link_off)
+        mw = load_i32(ptr_add(mode, w_off))
+        mh = load_i32(ptr_add(mode, h_off))
+        mr = load_i32(ptr_add(mode, r_off))
+        if mw == rw and mh == rh and mr > best_refresh {
+            best = mode
+            best_refresh = mr
+        }
+        cur = load_ptr(ptr_add(cur, c_offsetof("struct wl_list", "next")))
+    }
+    return best
+}
+
+multi_output_apply_one(wlr_output: ptr) bool {
+    if wlr_output == null or server_output_layout == null {
+        return false
+    }
+    name = multi_output_name(wlr_output)
+    line = multi_output_find_cfg_line(name)
+    if line == "" {
+        return false
+    }
+    cols = split(line, "\t")
+    if len(cols) < 7 {
+        return false
+    }
+    has_pos = to_int(cols[1])
+    px = to_int(cols[2])
+    py = to_int(cols[3])
+    has_res = to_int(cols[4])
+    rw = to_int(cols[5])
+    rh = to_int(cols[6])
+
+    if has_res != 0 and rw > 0 and rh > 0 {
+        state = c_calloc(1, c_sizeof("struct wlr_output_state"))
+        if state != null {
+            wlr_output_state_init(state)
+            wlr_output_state_set_enabled(state, true)
+            matched = multi_output_find_mode(wlr_output, rw, rh)
+            if matched != null {
+                wlr_output_state_set_mode(state, matched)
+            } else {
+                wlr_output_state_set_custom_mode(state, rw, rh, 0)
+            }
+            wlr_output_commit_state(wlr_output, state)
+            wlr_output_state_finish(state)
+            c_free(state)
+        }
+    }
+    if has_pos != 0 {
+        wlr_output_layout_add(server_output_layout, wlr_output, px, py)
+        return true
+    }
+    return false
+}
+
+multi_output_rec_for(wlr_output: ptr) ptr {
+    if outputs_head == null or wlr_output == null {
+        return null
+    }
+    rec = list_next(outputs_head)
+    while rec != outputs_head {
+        if load_ptr(ptr_add(rec, output_off(0))) == wlr_output {
+            return rec
+        }
+        rec = list_next(rec)
+    }
+    return null
+}
+
+multi_output_find_by_name(name: str) ptr {
+    if outputs_head == null or name == "" {
+        return null
+    }
+    rec = list_next(outputs_head)
+    while rec != outputs_head {
+        wlr_out = load_ptr(ptr_add(rec, output_off(0)))
+        if multi_output_name(wlr_out) == name {
+            return wlr_out
+        }
+        rec = list_next(rec)
+    }
+    return null
+}
+
+multi_output_for_ws(ws: int) ptr {
+    if outputs_head == null {
+        return null
+    }
+    if config_ws_outputs != "" {
+        ws_str = to_str(ws)
+        target_name = ""
+        for line in split(config_ws_outputs, "\n") {
+            if line != "" {
+                cols = split(line, "\t")
+                if len(cols) >= 2 and cols[0] == ws_str {
+                    target_name = cols[1]
+                }
+            }
+        }
+        if target_name != "" {
+            found = multi_output_find_by_name(target_name)
+            if found != null {
+                return found
+            }
+        }
+    }
+    rec = list_next(outputs_head)
+    if rec != outputs_head {
+        return load_ptr(ptr_add(rec, output_off(0)))
+    }
+    return null
+}
+
+multi_output_sync_usable(ws: int) {
+    target = multi_output_for_ws(ws)
+    if target == null {
+        return
+    }
+    rec = multi_output_rec_for(target)
+    if rec == null {
+        return
+    }
+    uw = load_i32(ptr_add(rec, output_off(5)))
+    uh = load_i32(ptr_add(rec, output_off(6)))
+    if uw > 0 and uh > 0 {
+        usable_x = load_i32(ptr_add(rec, output_off(3)))
+        usable_y = load_i32(ptr_add(rec, output_off(4)))
+        usable_w = uw
+        usable_h = uh
+    } else {
+        box = c_calloc(1, c_sizeof("struct wlr_box"))
+        if box != null {
+            wlr_output_layout_get_box(server_output_layout, target, box)
+            usable_x = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "x")))
+            usable_y = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "y")))
+            usable_w = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "width")))
+            usable_h = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "height")))
+            c_free(box)
+        }
+    }
+}
+
+multi_output_first_ws_for_name(name: str) int {
+    if config_ws_outputs == "" or name == "" {
+        return 0
+    }
+    for line in split(config_ws_outputs, "\n") {
+        if line != "" {
+            cols = split(line, "\t")
+            if len(cols) >= 2 and cols[1] == name {
+                ws = to_int(cols[0])
+                if ws >= 1 and ws <= 10 {
+                    return ws
+                }
+            }
+        }
+    }
+    return 0
+}
+
+multi_output_ws_used_mask() int {
+    mask = 0
+    if outputs_head == null {
+        return mask
+    }
+    rec = list_next(outputs_head)
+    while rec != outputs_head {
+        ws = load_i32(ptr_add(rec, output_off(7)))
+        if ws >= 1 and ws <= 10 {
+            mask = mask | (1 << (ws - 1))
+        }
+        rec = list_next(rec)
+    }
+    return mask
+}
+
+multi_output_init_active_ws() {
+    if outputs_head == null {
+        return
+    }
+    // まず設定済みの workspace <N> output <name> に基づいて各出力へ初期ワークスペースを割り当てる
+    rec = list_next(outputs_head)
+    while rec != outputs_head {
+        wlr_out = load_ptr(ptr_add(rec, output_off(0)))
+        name = multi_output_name(wlr_out)
+        assigned = multi_output_first_ws_for_name(name)
+        if assigned > 0 {
+            store_i32(ptr_add(rec, output_off(7)), assigned)
+        }
+        rec = list_next(rec)
+    }
+    // 未割当の出力には空きワークスペース（1..10）を順番に割り当てる
+    used = multi_output_ws_used_mask()
+    rec = list_next(outputs_head)
+    while rec != outputs_head {
+        cur_ws = load_i32(ptr_add(rec, output_off(7)))
+        if cur_ws < 1 or cur_ws > 10 {
+            cand = 1
+            while cand <= 10 and (used & (1 << (cand - 1))) != 0 {
+                cand = cand + 1
+            }
+            if cand > 10 {
+                cand = 1
+            }
+            store_i32(ptr_add(rec, output_off(7)), cand)
+            used = used | (1 << (cand - 1))
+        }
+        rec = list_next(rec)
+    }
+}
+
+multi_output_ws_is_visible(ws: int) bool {
+    if outputs_head == null or list_next(outputs_head) == outputs_head {
+        return ws == current_ws
+    }
+    rec = list_next(outputs_head)
+    while rec != outputs_head {
+        if load_i32(ptr_add(rec, output_off(7))) == ws {
+            return true
+        }
+        rec = list_next(rec)
+    }
+    return false
+}
+
+multi_output_activate_ws(n: int) {
+    if outputs_head == null or list_next(outputs_head) == outputs_head {
+        return
+    }
+    // すでに別モニタで表示中ならそのモニタ配置を維持する
+    rec = list_next(outputs_head)
+    while rec != outputs_head {
+        if load_i32(ptr_add(rec, output_off(7))) == n {
+            return
+        }
+        rec = list_next(rec)
+    }
+    target = multi_output_for_ws(n)
+    trec = multi_output_rec_for(target)
+    if trec != null {
+        store_i32(ptr_add(trec, output_off(7)), n)
+    }
+}
+
+multi_output_sync_ws_at_cursor() {
+    if outputs_head == null or server_cursor == null or server_output_layout == null {
+        return
+    }
+    first = list_next(outputs_head)
+    if first == outputs_head or list_next(first) == outputs_head {
+        // 単一出力時は何もしない
+        return
+    }
+    cx = to_int(load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "x"))))
+    cy = to_int(load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "y"))))
+    box = c_calloc(1, c_sizeof("struct wlr_box"))
+    if box == null {
+        return
+    }
+    rec = first
+    while rec != outputs_head {
+        wlr_out = load_ptr(ptr_add(rec, output_off(0)))
+        if wlr_out != null {
+            wlr_output_layout_get_box(server_output_layout, wlr_out, box)
+            ox = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "x")))
+            oy = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "y")))
+            ow = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "width")))
+            oh = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "height")))
+            if cx >= ox and cx < ox + ow and cy >= oy and cy < oy + oh {
+                aws = load_i32(ptr_add(rec, output_off(7)))
+                if aws >= 1 and aws <= 10 and aws != current_ws {
+                    current_ws = aws
+                    multi_output_sync_usable(current_ws)
+                    hibiki_ipc_notify_workspace()
+                }
+                break
+            }
+        }
+        rec = list_next(rec)
+    }
+    c_free(box)
+}
+
+multi_output_apply_all() {
+    if outputs_head == null {
+        return
+    }
+    rec = list_next(outputs_head)
+    while rec != outputs_head {
+        wlr_out = load_ptr(ptr_add(rec, output_off(0)))
+        multi_output_apply_one(wlr_out)
+        rec = list_next(rec)
+    }
+    multi_output_init_active_ws()
+    arrange_layers()
+    apply_all_visibility()
+    multi_output_sync_usable(current_ws)
+    retile()
+}
+
+// ---- IME 候補ポップアップ（wlr_input_popup_surface_v2 / fcitx5・Kanade 用） ----
+
+im_popup_update_one(rec: ptr) {
+    if rec == null {
+        return
+    }
+    popup = load_ptr(ptr_add(rec, record_off(0)))
+    scene_tree = load_ptr(ptr_add(rec, record_off(1)))
+    if popup == null or scene_tree == null {
+        return
+    }
+    node = ptr_add(scene_tree, c_offsetof("struct wlr_scene_tree", "node"))
+    if ti_focused == null or load_u8(ptr_add(ti_focused, c_offsetof("struct wlr_text_input_v3", "current_enabled"))) == 0 {
+        wlr_scene_node_set_enabled(node, false)
+        return
+    }
+    ox = output_x()
+    oy = output_y()
+    ow = output_width()
+    oh = output_height()
+    if ow <= 0 {
+        ow = 1280
+    }
+    if oh <= 0 {
+        oh = 720
+    }
+    fx = ox
+    fy = oy
+    if focused_view > 0 {
+        v = find_view(focused_view)
+        if v != null {
+            fx = load_i32(ptr_add(v, view_off(5)))
+            fy = load_i32(ptr_add(v, view_off(6)))
+        }
+    }
+    features = load_i32(ptr_add(ti_focused, c_offsetof("struct wlr_text_input_v3", "current.features")))
+    cx = 0
+    cy = 0
+    cw = 0
+    ch = 0
+    if (features & 4) != 0 {
+        cx = load_i32(ptr_add(ti_focused, c_offsetof("struct wlr_text_input_v3", "current.cursor_rectangle.x")))
+        cy = load_i32(ptr_add(ti_focused, c_offsetof("struct wlr_text_input_v3", "current.cursor_rectangle.y")))
+        cw = load_i32(ptr_add(ti_focused, c_offsetof("struct wlr_text_input_v3", "current.cursor_rectangle.width")))
+        ch = load_i32(ptr_add(ti_focused, c_offsetof("struct wlr_text_input_v3", "current.cursor_rectangle.height")))
+    }
+    px = fx + cx
+    py = fy + cy + ch
+    if ch <= 0 {
+        py = fy + cy + 24
+    }
+    surf = load_ptr(ptr_add(popup, c_offsetof("struct wlr_input_popup_surface_v2", "surface")))
+    pw = 0
+    ph = 0
+    if surf != null {
+        pw = load_i32(ptr_add(surf, c_offsetof("struct wlr_surface", "current.width")))
+        ph = load_i32(ptr_add(surf, c_offsetof("struct wlr_surface", "current.height")))
+    }
+    if pw > 0 and px + pw > ox + ow {
+        px = ox + ow - pw
+    }
+    if px < ox {
+        px = ox
+    }
+    if ph > 0 and py + ph > oy + oh {
+        py = fy + cy - ph
+        if py < oy {
+            py = oy
+        }
+    }
+    if py < oy {
+        py = oy
+    }
+    wlr_scene_node_set_enabled(node, true)
+    wlr_scene_node_set_position(node, px, py)
+    wlr_scene_node_raise_to_top(node)
+    if im_popup_box_scratch == null {
+        im_popup_box_scratch = c_calloc(1, c_sizeof("struct wlr_box"))
+    }
+    if im_popup_box_scratch != null {
+        store_i32(ptr_add(im_popup_box_scratch, c_offsetof("struct wlr_box", "x")), fx + cx - px)
+        store_i32(ptr_add(im_popup_box_scratch, c_offsetof("struct wlr_box", "y")), fy + cy - py)
+        store_i32(ptr_add(im_popup_box_scratch, c_offsetof("struct wlr_box", "width")), cw)
+        store_i32(ptr_add(im_popup_box_scratch, c_offsetof("struct wlr_box", "height")), ch)
+        wlr_input_popup_surface_v2_send_text_input_rectangle(popup, im_popup_box_scratch)
+    }
+}
+
+im_popup_update_all() {
+    if im_popups_head == null {
+        return
+    }
+    rec = list_next(im_popups_head)
+    while rec != im_popups_head {
+        im_popup_update_one(rec)
+        rec = list_next(rec)
+    }
+}
+
+im_popup_commit_handler(li: ptr, data: ptr) {
+    im_popup_update_one(li_owner(li))
+}
+
+im_popup_destroy_handler(li: ptr, data: ptr) {
+    rec = li_owner(li)
+    if rec == null {
+        return
+    }
+    li_remove(load_ptr(ptr_add(rec, record_off(2))))
+    li_remove(load_ptr(ptr_add(rec, record_off(4))))
+    li_remove(li)
+    scene_tree = load_ptr(ptr_add(rec, record_off(1)))
+    if scene_tree != null {
+        wlr_scene_node_destroy(ptr_add(scene_tree, c_offsetof("struct wlr_scene_tree", "node")))
+    }
+    wl_list_remove(rec)
+    c_free(rec)
+}
+
+im_popup_new_handler(li: ptr, data: ptr) {
+    popup = data
+    if popup == null or layer_tree_overlay == null {
+        return
+    }
+    if im_popups_head == null {
+        im_popups_head = c_calloc(1, c_sizeof("struct wl_list"))
+        if im_popups_head == null {
+            return
+        }
+        wl_list_init(im_popups_head)
+    }
+    surf = load_ptr(ptr_add(popup, c_offsetof("struct wlr_input_popup_surface_v2", "surface")))
+    if surf == null {
+        return
+    }
+    scene_tree = wlr_scene_subsurface_tree_create(layer_tree_overlay, surf)
+    if scene_tree == null {
+        return
+    }
+    rec = c_calloc(1, record_off(5))
+    if rec == null {
+        wlr_scene_node_destroy(ptr_add(scene_tree, c_offsetof("struct wlr_scene_tree", "node")))
+        return
+    }
+    store_ptr(ptr_add(rec, record_off(0)), popup)
+    store_ptr(ptr_add(rec, record_off(1)), scene_tree)
+    store_ptr(ptr_add(rec, record_off(2)), sig_add(
+        ptr_add(surf, c_offsetof("struct wlr_surface", "events.commit")),
+        fn_ptr(im_popup_commit_handler), rec
+    ))
+    store_ptr(ptr_add(rec, record_off(3)), sig_add(
+        ptr_add(popup, c_offsetof("struct wlr_input_popup_surface_v2", "events.destroy")),
+        fn_ptr(im_popup_destroy_handler), rec
+    ))
+    store_ptr(ptr_add(rec, record_off(4)), sig_add(
+        ptr_add(surf, c_offsetof("struct wlr_surface", "events.map")),
+        fn_ptr(im_popup_commit_handler), rec
+    ))
+    wl_list_insert(load_ptr(ptr_add(im_popups_head, c_offsetof("struct wl_list", "prev"))), rec)
+    im_popup_update_one(rec)
+}
+
+im_popup_attach(im: ptr) {
+    im_popup_detach()
+    if im == null {
+        return
+    }
+    li_im_new_popup = sig_add(
+        ptr_add(im, c_offsetof("struct wlr_input_method_v2", "events.new_popup_surface")),
+        fn_ptr(im_popup_new_handler),
+        im
+    )
+}
+
+im_popup_detach() {
+    if li_im_new_popup != null {
+        li_remove(li_im_new_popup)
+        li_im_new_popup = null
+    }
+}

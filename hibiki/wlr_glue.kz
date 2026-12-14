@@ -1,0 +1,2637 @@
+// hibiki: 最小限の wlroots 0.19 グルー層を Kaze で実装する。
+// ヘッダのレイアウト・定数は cinclude + c_* クエリで実物から取り、
+// wl_list / wl_listener の操作だけをここで書く。
+
+use "layer_shell.kz"
+
+cinclude "errno.h"
+cinclude "signal.h"
+cinclude "stdbool.h"
+cinclude "stdint.h"
+cinclude "stdio.h"
+cinclude "stdlib.h"
+cinclude "string.h"
+cinclude "time.h"
+cinclude "unistd.h"
+cinclude "linux/input-event-codes.h"
+cinclude "sys/types.h"
+cinclude "sys/wait.h"
+cinclude "sys/un.h"
+cinclude "wayland-server-core.h"
+cinclude "wayland-server-protocol.h"
+cinclude "wlr/backend.h"
+cinclude "wlr/backend/headless.h"
+cinclude "wlr/backend/multi.h"
+cinclude "wlr/render/allocator.h"
+cinclude "wlr/render/wlr_renderer.h"
+cinclude "wlr/types/wlr_compositor.h"
+cinclude "wlr/types/wlr_cursor.h"
+cinclude "wlr/types/wlr_data_device.h"
+cinclude "wlr/types/wlr_input_device.h"
+cinclude "wlr/types/wlr_keyboard.h"
+cinclude "wlr/types/wlr_output.h"
+cinclude "wlr/types/wlr_output_layout.h"
+cinclude "wlr/types/wlr_pointer.h"
+cinclude "wlr/types/wlr_scene.h"
+cinclude "wlr/types/wlr_seat.h"
+cinclude "wlr/types/wlr_shm.h"
+cinclude "wlr/types/wlr_subcompositor.h"
+cinclude "wlr/types/wlr_xcursor_manager.h"
+cinclude "wlr/types/wlr_xdg_shell.h"
+cinclude "wlr/types/wlr_screencopy_v1.h"
+cinclude "wlr/types/wlr_text_input_v3.h"
+cinclude "wlr/types/wlr_input_method_v2.h"
+cinclude "wlr/types/wlr_xdg_output_v1.h"
+cinclude "wlr/xwayland/xwayland.h"
+cinclude "wlr/util/box.h"
+cinclude "xkbcommon/xkbcommon.h"
+
+// ---- libc ----
+
+extern "calloc" c_calloc(n: int, size: int) ptr
+extern "free" c_free(p: ptr)
+extern "getenv" c_getenv(name: str) ptr
+extern "setenv" c_setenv(name: str, value: ptr, overwrite: int) int
+extern "setenv" c_setenv_str(name: str, value: str, overwrite: int) int
+extern "strstr" c_strstr(haystack: ptr, needle: str) ptr
+extern "strncmp" c_strncmp(a: ptr, b: str, n: int) int
+extern "memcpy" c_memcpy(dst: ptr, src: str, n: int) ptr
+extern "socket" c_socket(domain: int, ty: int, protocol: int) int
+extern "bind" c_bind(fd: int, addr: ptr, addrlen: int) int
+extern "read" c_read(fd: int, buf: ptr, n: int) int
+extern "close" c_close(fd: int) int
+extern "unlink" c_unlink(path: str) int
+extern "getpid" c_getpid() int
+extern "fflush" c_fflush(stream: ptr) int
+extern "fork" c_fork() int
+extern "execl" c_execl(path: str, arg0: str, arg1: str, arg2: str, rest: ptr) int
+extern "_exit" c_exit_now(code: int)
+extern "clock_gettime" c_clock_gettime(clk: int, tp: ptr) int
+
+// ---- wayland-server ----
+
+extern wl_display_create() ptr
+extern wl_display_get_event_loop(d: ptr) ptr
+extern wl_display_add_socket_auto(d: ptr) ptr
+extern wl_display_run(d: ptr)
+extern wl_display_terminate(d: ptr)
+extern wl_display_destroy_clients(d: ptr)
+extern wl_display_destroy(d: ptr)
+extern wl_event_loop_add_signal(loop: ptr, sig: int, cb: ptr, data: ptr) ptr
+extern wl_event_loop_add_fd(loop: ptr, fd: int, mask: int, cb: ptr, data: ptr) ptr
+extern wl_event_loop_add_timer(loop: ptr, cb: ptr, data: ptr) ptr
+extern wl_event_source_timer_update(source: ptr, ms: int) int
+extern wl_list_init(list: ptr)
+extern wl_list_insert(list: ptr, elm: ptr)
+extern wl_list_remove(elm: ptr)
+extern wl_list_empty(list: ptr) int
+
+// ---- wlroots ----
+
+extern wlr_backend_autocreate(loop: ptr, session: ptr) ptr
+extern wlr_backend_start(backend: ptr) bool
+extern wlr_backend_is_multi(backend: ptr) bool
+extern wlr_backend_is_headless(backend: ptr) bool
+extern wlr_multi_for_each_backend(backend: ptr, cb: ptr, data: ptr)
+extern wlr_headless_add_output(backend: ptr, w: int, h: int) ptr
+extern wlr_renderer_autocreate(backend: ptr) ptr
+extern wlr_renderer_init_wl_display(renderer: ptr, d: ptr) bool
+extern wlr_allocator_autocreate(backend: ptr, renderer: ptr) ptr
+extern wlr_compositor_create(d: ptr, version: int, renderer: ptr) ptr
+extern wlr_subcompositor_create(d: ptr) ptr
+extern wlr_data_device_manager_create(d: ptr) ptr
+extern wlr_shm_create_with_renderer(d: ptr, version: int, renderer: ptr) ptr
+extern wlr_output_layout_create(d: ptr) ptr
+extern wlr_output_layout_get_box(layout: ptr, reference: ptr, box: ptr)
+extern wlr_output_layout_add_auto(layout: ptr, output: ptr) ptr
+extern wlr_output_layout_get_center_output(layout: ptr) ptr
+extern wlr_output_init_render(output: ptr, allocator: ptr, renderer: ptr) bool
+extern wlr_output_preferred_mode(output: ptr) ptr
+extern wlr_output_state_init(state: ptr)
+extern wlr_output_state_set_enabled(state: ptr, enabled: bool)
+extern wlr_output_state_set_mode(state: ptr, mode: ptr)
+extern wlr_output_commit_state(output: ptr, state: ptr) bool
+extern wlr_output_state_finish(state: ptr)
+extern wlr_scene_create() ptr
+extern wlr_scene_attach_output_layout(scene: ptr, layout: ptr) ptr
+extern wlr_scene_output_create(scene: ptr, output: ptr) ptr
+extern wlr_scene_output_layout_add_output(sl: ptr, lo: ptr, so: ptr)
+extern wlr_scene_get_scene_output(scene: ptr, output: ptr) ptr
+extern wlr_scene_output_commit(so: ptr, state: ptr) bool
+extern wlr_scene_output_send_frame_done(so: ptr, ts: ptr)
+extern wlr_scene_xdg_surface_create(parent: ptr, surface: ptr) ptr
+extern wlr_scene_node_at(node: ptr, x: float, y: float, sx: ptr, sy: ptr) ptr
+extern wlr_scene_node_set_position(node: ptr, x: int, y: int)
+extern wlr_scene_node_set_enabled(node: ptr, enabled: bool)
+extern wlr_scene_node_raise_to_top(node: ptr)
+extern wlr_scene_node_coords(node: ptr, lx: ptr, ly: ptr) bool
+extern wlr_scene_buffer_from_node(node: ptr) ptr
+extern wlr_scene_surface_try_from_buffer(buffer: ptr) ptr
+extern wlr_xdg_shell_create(d: ptr, version: int) ptr
+extern wlr_xdg_toplevel_set_activated(toplevel: ptr, activated: bool)
+extern wlr_xdg_toplevel_set_size(toplevel: ptr, w: int, h: int)
+extern wlr_xdg_toplevel_send_close(toplevel: ptr)
+extern wlr_screencopy_manager_v1_create(d: ptr) ptr
+extern wlr_xdg_output_manager_v1_create(d: ptr, layout: ptr) ptr
+extern wlr_output_create_global(output: ptr, d: ptr)
+extern wlr_text_input_manager_v3_create(d: ptr) ptr
+extern wlr_text_input_v3_send_enter(ti: ptr, surface: ptr)
+extern wlr_text_input_v3_send_leave(ti: ptr)
+extern wlr_text_input_v3_send_preedit_string(ti: ptr, text: ptr, cursor_begin: int, cursor_end: int)
+extern wlr_text_input_v3_send_commit_string(ti: ptr, text: ptr)
+extern wlr_text_input_v3_send_delete_surrounding_text(ti: ptr, before_length: int, after_length: int)
+extern wlr_text_input_v3_send_done(ti: ptr)
+extern wlr_input_method_manager_v2_create(d: ptr) ptr
+extern wlr_input_method_v2_send_activate(im: ptr)
+extern wlr_input_method_v2_send_deactivate(im: ptr)
+extern wlr_input_method_v2_send_surrounding_text(im: ptr, text: ptr, cursor: int, anchor: int)
+extern wlr_input_method_v2_send_content_type(im: ptr, hint: int, purpose: int)
+extern wlr_input_method_v2_send_text_change_cause(im: ptr, cause: int)
+extern wlr_input_method_v2_send_done(im: ptr)
+extern wlr_input_method_keyboard_grab_v2_send_key(grab: ptr, time: int, key: int, state: int)
+extern wlr_input_method_keyboard_grab_v2_send_modifiers(grab: ptr, mods: ptr)
+extern wlr_input_method_keyboard_grab_v2_set_keyboard(grab: ptr, kb: ptr)
+extern wl_resource_get_client(resource: ptr) ptr
+extern wlr_xwayland_create(d: ptr, compositor: ptr, lazy: bool) ptr
+extern wlr_xwayland_destroy(xw: ptr)
+extern wlr_xwayland_set_seat(xw: ptr, seat: ptr)
+extern wlr_xwayland_surface_configure(xs: ptr, x: int, y: int, w: int, h: int)
+extern wlr_xwayland_surface_activate(xs: ptr, activated: bool)
+extern wlr_xwayland_surface_close(xs: ptr)
+extern wlr_xwayland_surface_set_fullscreen(xs: ptr, fullscreen: bool)
+extern wlr_xwayland_surface_override_redirect_wants_focus(xs: ptr) bool
+extern wlr_scene_surface_create(parent: ptr, surface: ptr) ptr
+extern wlr_scene_node_destroy(node: ptr)
+extern wlr_cursor_create() ptr
+extern wlr_cursor_attach_output_layout(cursor: ptr, layout: ptr)
+extern wlr_cursor_set_xcursor(cursor: ptr, mgr: ptr, name: str) bool
+extern wlr_cursor_attach_input_device(cursor: ptr, device: ptr)
+extern wlr_cursor_move(cursor: ptr, device: ptr, dx: float, dy: float) bool
+extern wlr_cursor_warp_absolute(cursor: ptr, device: ptr, x: float, y: float) bool
+extern wlr_cursor_warp_closest(cursor: ptr, device: ptr, x: float, y: float) bool
+extern wlr_cursor_set_surface(cursor: ptr, surface: ptr, hx: int, hy: int)
+extern wlr_xcursor_manager_create(name: ptr, size: int) ptr
+extern wlr_xcursor_manager_load(mgr: ptr, scale: float) bool
+extern wlr_seat_create(d: ptr, name: str) ptr
+extern wlr_seat_set_capabilities(seat: ptr, caps: int)
+extern wlr_seat_set_keyboard(seat: ptr, kb: ptr)
+extern wlr_seat_get_keyboard(seat: ptr) ptr
+extern wlr_seat_keyboard_notify_key(seat: ptr, time: int, key: int, state: int)
+extern wlr_seat_keyboard_notify_modifiers(seat: ptr, mods: ptr)
+extern wlr_seat_keyboard_notify_enter(seat: ptr, surface: ptr, keycodes: ptr, n: int, mods: ptr)
+extern wlr_seat_keyboard_notify_clear_focus(seat: ptr)
+extern wlr_seat_pointer_clear_focus(seat: ptr)
+extern wlr_seat_pointer_notify_clear_focus(seat: ptr)
+extern wlr_seat_pointer_notify_enter(seat: ptr, surface: ptr, sx: float, sy: float)
+extern wlr_seat_pointer_notify_motion(seat: ptr, time: int, sx: float, sy: float)
+extern wlr_seat_pointer_notify_button(seat: ptr, time: int, button: int, state: int)
+extern wlr_seat_pointer_notify_axis(seat: ptr, time: int, orientation: int,
+    value: float, discrete: int, source: int, direction: int)
+extern wlr_seat_pointer_notify_frame(seat: ptr)
+extern wlr_keyboard_from_input_device(device: ptr) ptr
+extern wlr_keyboard_set_keymap(kb: ptr, keymap: ptr)
+extern wlr_keyboard_set_repeat_info(kb: ptr, rate: int, delay: int)
+extern wlr_keyboard_get_modifiers(kb: ptr) int
+
+// ---- xkbcommon ----
+
+extern xkb_context_new(flags: int) ptr
+extern xkb_context_unref(ctx: ptr)
+extern xkb_keymap_new_from_names(ctx: ptr, names: ptr, flags: int) ptr
+extern xkb_keymap_unref(keymap: ptr)
+extern xkb_state_key_get_one_sym(state: ptr, keycode: int) int
+
+// ---- グローバル（C の static struct hibiki_server をスカラーに分解する） ----
+
+server_display: ptr = null
+server_backend: ptr = null
+server_renderer: ptr = null
+server_allocator: ptr = null
+server_compositor: ptr = null
+server_subcompositor: ptr = null
+server_data_device_manager: ptr = null
+server_shm: ptr = null
+server_output_layout: ptr = null
+server_scene: ptr = null
+server_scene_layout: ptr = null
+server_xdg_shell: ptr = null
+server_cursor: ptr = null
+server_cursor_manager: ptr = null
+server_seat: ptr = null
+server_screencopy: ptr = null
+server_xdg_output_manager: ptr = null
+server_text_input_manager: ptr = null
+server_input_method_manager: ptr = null
+server_xwayland: ptr = null
+xwayland_display: str = ""
+views_tree: ptr = null
+
+text_inputs_head: ptr = null
+ti_focused: ptr = null
+current_input_method: ptr = null
+im_grab: ptr = null
+li_ti_new: ptr = null
+li_im_new: ptr = null
+li_im_commit: ptr = null
+li_im_grab_keyboard: ptr = null
+li_im_destroy: ptr = null
+li_grab_destroy: ptr = null
+li_xwayland_new_surface: ptr = null
+li_xwayland_ready: ptr = null
+layer_kick_timer: ptr = null
+
+views_head: ptr = null
+outputs_head: ptr = null
+keyboards_head: ptr = null
+
+li_new_output: ptr = null
+li_new_input: ptr = null
+li_new_toplevel: ptr = null
+li_request_cursor: ptr = null
+li_cursor_motion: ptr = null
+li_cursor_motion_absolute: ptr = null
+li_cursor_button: ptr = null
+li_cursor_axis: ptr = null
+li_cursor_frame: ptr = null
+
+g_on_map: ptr = null
+g_on_unmap: ptr = null
+g_on_key: ptr = null
+
+socket_name: ptr = null
+
+f64_scratch: ptr = null
+timespec_scratch: ptr = null
+pointer_scratch: ptr = null
+
+next_view_id: int = 0
+focused_view: int = 0
+scratch_view: int = 0
+pointer_count: int = 0
+keyboard_count: int = 0
+
+current_ws: int = 1
+drag_mode: int = 0
+drag_button: int = 0
+drag_view: ptr = null
+drag_start_cx: float = 0.0
+drag_start_cy: float = 0.0
+drag_start_x: int = 0
+drag_start_y: int = 0
+drag_start_w: int = 0
+drag_start_h: int = 0
+ctl_socket_path: str = ""
+ctl_fd: int = 0
+ctl_buf: ptr = null
+coords_scratch: ptr = null
+last_physical_kb: ptr = null
+pointer_buttons_down: int = 0
+pointer_grab_surface: ptr = null
+pointer_grab_ox: int = 0
+pointer_grab_oy: int = 0
+last_pointer_surface: ptr = null
+last_pointer_ox: int = 0
+last_pointer_oy: int = 0
+
+// ---- レイアウト補助（手書きの数値を使わず、ヘッダ由来の式だけで作る） ----
+
+// レコードは先頭の struct wl_list に続けて 1 ポインタ幅のスロットを並べる。
+// スロットの幅は wl_list.next のメンバーサイズ、各スロットは wl_list の
+// アラインに切り上げて置く（i64 の id もポインタも自然境界に載る）。
+ptr_width() int {
+    return c_member_size("struct wl_list", "next")
+}
+
+record_off(n: int) int {
+    raw = c_sizeof("struct wl_list") + n * ptr_width()
+    a = c_alignof("struct wl_list")
+    return (raw + a - 1) / a * a
+}
+
+view_off(n: int) int {
+    return record_off(n)
+}
+
+output_off(n: int) int {
+    return record_off(n)
+}
+
+keyboard_off(n: int) int {
+    return record_off(n)
+}
+
+li_owner(li: ptr) ptr {
+    return load_ptr(ptr_add(li, c_sizeof("struct wl_listener")))
+}
+
+sig_add(sig: ptr, handler: ptr, owner: ptr) ptr {
+    block = c_calloc(1, c_sizeof("struct wl_listener") + c_sizeof("void *"))
+    store_ptr(ptr_add(block, c_offsetof("struct wl_listener", "notify")), handler)
+    store_ptr(ptr_add(block, c_sizeof("struct wl_listener")), owner)
+    wl_list_insert(load_ptr(ptr_add(sig, c_offsetof("struct wl_signal", "listener_list") + c_offsetof("struct wl_list", "prev"))), ptr_add(block, c_offsetof("struct wl_listener", "link")))
+    return block
+}
+
+li_remove(block: ptr) {
+    if block == null {
+        return
+    }
+    wl_list_remove(ptr_add(block, c_offsetof("struct wl_listener", "link")))
+    c_free(block)
+}
+
+list_next(el: ptr) ptr {
+    return load_ptr(ptr_add(el, c_offsetof("struct wl_list", "next")))
+}
+
+list_prev(el: ptr) ptr {
+    return load_ptr(ptr_add(el, c_offsetof("struct wl_list", "prev")))
+}
+
+view_type_of(view: ptr) int {
+    return load_i32(ptr_add(view, view_off(20)))
+}
+
+view_mapped(view: ptr) bool {
+    return load_u8(ptr_add(view, view_off(3))) != 0
+}
+
+view_id_of(view: ptr) int {
+    return load_i64(ptr_add(view, view_off(2)))
+}
+
+view_ws_of(view: ptr) int {
+    return load_i32(ptr_add(view, view_off(13)))
+}
+
+view_floating_of(view: ptr) bool {
+    return load_u8(ptr_add(view, view_off(14))) != 0
+}
+
+view_fullscreen_of(view: ptr) bool {
+    return load_u8(ptr_add(view, view_off(15))) != 0
+}
+
+// slot 26: スクラッチパッド状態。0=通常, 1=退避中(非表示), 2=表示中。
+view_scratch_of(view: ptr) int {
+    return load_u8(ptr_add(view, view_off(26)))
+}
+
+scene_node_of(view: ptr) ptr {
+    scene = load_ptr(ptr_add(view, view_off(1)))
+    if scene == null {
+        return null
+    }
+    if view_type_of(view) == 0 {
+        return ptr_add(scene, c_offsetof("struct wlr_scene_tree", "node"))
+    }
+    buffer = load_ptr(ptr_add(scene, c_offsetof("struct wlr_scene_surface", "buffer")))
+    if buffer == null {
+        return null
+    }
+    return buffer
+}
+
+view_surface(view: ptr) ptr {
+    if view_type_of(view) == 0 {
+        return surface_of_toplevel(toplevel_of(view))
+    }
+    return load_ptr(ptr_add(load_ptr(ptr_add(view, view_off(0))),
+        c_offsetof("struct wlr_xwayland_surface", "surface")))
+}
+
+apply_view_visibility(view: ptr) {
+    node = scene_node_of(view)
+    if node == null {
+        return
+    }
+    wlr_scene_node_set_enabled(node, multi_output_ws_is_visible(view_ws_of(view)) and view_scratch_of(view) != 1)
+    fx_update_view_shadow(view)
+}
+
+apply_all_visibility() {
+    view = list_next(views_head)
+    while view != views_head {
+        apply_view_visibility(view)
+        view = list_next(view)
+    }
+}
+
+toplevel_of(view: ptr) ptr {
+    return load_ptr(ptr_add(view, view_off(0)))
+}
+
+surface_of_toplevel(toplevel: ptr) ptr {
+    base = load_ptr(ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "base")))
+    return load_ptr(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "surface")))
+}
+
+// ---- 内部処理 ----
+
+output_x() int {
+    if server_output_layout == null {
+        return 0
+    }
+    target = multi_output_for_ws(current_ws)
+    box = c_calloc(1, c_sizeof("struct wlr_box"))
+    wlr_output_layout_get_box(server_output_layout, target, box)
+    x = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "x")))
+    c_free(box)
+    return x
+}
+
+output_y() int {
+    if server_output_layout == null {
+        return 0
+    }
+    target = multi_output_for_ws(current_ws)
+    box = c_calloc(1, c_sizeof("struct wlr_box"))
+    wlr_output_layout_get_box(server_output_layout, target, box)
+    y = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "y")))
+    c_free(box)
+    return y
+}
+
+output_width() int {
+    if server_output_layout == null {
+        return 0
+    }
+    target = multi_output_for_ws(current_ws)
+    box = c_calloc(1, c_sizeof("struct wlr_box"))
+    wlr_output_layout_get_box(server_output_layout, target, box)
+    w = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "width")))
+    c_free(box)
+    if w > 0 {
+        return w
+    }
+    return 0
+}
+
+output_height() int {
+    if server_output_layout == null {
+        return 0
+    }
+    target = multi_output_for_ws(current_ws)
+    box = c_calloc(1, c_sizeof("struct wlr_box"))
+    wlr_output_layout_get_box(server_output_layout, target, box)
+    h = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "height")))
+    c_free(box)
+    if h > 0 {
+        return h
+    }
+    return 0
+}
+
+find_view(view_id: int) ptr {
+    view = list_next(views_head)
+    while view != views_head {
+        if view_id_of(view) == view_id {
+            return view
+        }
+        view = list_next(view)
+    }
+    return null
+}
+
+view_at(lx: float, ly: float) ptr {
+    found = null
+    view = list_next(views_head)
+    while view != views_head {
+        if view_mapped(view) and multi_output_ws_is_visible(view_ws_of(view)) and view_scratch_of(view) != 1 {
+            x = to_float(load_i32(ptr_add(view, view_off(5))))
+            y = to_float(load_i32(ptr_add(view, view_off(6))))
+            w = to_float(load_i32(ptr_add(view, view_off(7))))
+            h = to_float(load_i32(ptr_add(view, view_off(8))))
+            if lx >= x and lx < x + w and ly >= y and ly < y + h {
+                found = view
+            }
+        }
+        view = list_next(view)
+    }
+    return found
+}
+
+seat_enter_surface(surface: ptr) {
+    if surface == null {
+        return
+    }
+    phys = first_physical_keyboard()
+    if phys != null {
+        wlr_seat_set_keyboard(server_seat, phys)
+    }
+    keyboard = wlr_seat_get_keyboard(server_seat)
+    if keyboard != null {
+        wlr_seat_keyboard_notify_enter(server_seat, surface,
+            ptr_add(keyboard, c_offsetof("struct wlr_keyboard", "keycodes")),
+            load_i32(ptr_add(keyboard, c_offsetof("struct wlr_keyboard", "num_keycodes"))),
+            ptr_add(keyboard, c_offsetof("struct wlr_keyboard", "modifiers")))
+    } else {
+        wlr_seat_keyboard_notify_enter(server_seat, surface, null, 0, null)
+    }
+}
+
+focus_view(view_id: int) {
+    target = find_view(view_id)
+    if target == null {
+        return
+    }
+    if not view_mapped(target) {
+        return
+    }
+    target_ws = view_ws_of(target)
+    if not multi_output_ws_is_visible(target_ws) {
+        return
+    }
+    if target_ws != current_ws {
+        current_ws = target_ws
+        multi_output_sync_usable(current_ws)
+    }
+    if view_scratch_of(target) == 1 {
+        return
+    }
+    target_type = view_type_of(target)
+    if target_type == 2 {
+        node = scene_node_of(target)
+        if node != null {
+            wlr_scene_node_raise_to_top(node)
+        }
+        return
+    }
+    // タブ表示では全 view が同じ矩形に重なる。フォーカス切替は activate の
+    // 送信（xdg configure を誘発する）を伴わず、raise とキーボードフォーカス
+    // だけで行う（タブ切替でクライアントへ configure を飛ばさない）。
+    tabbed = layout_is_tabbed(ws_layout_bits, current_ws)
+    if not tabbed {
+        view = list_next(views_head)
+        while view != views_head {
+            if view_type_of(view) == 0 {
+                toplevel = toplevel_of(view)
+                flags = load_u8(ptr_add(view, view_off(4)))
+                if view_id_of(view) == view_id {
+                    if (flags & 2) == 0 {
+                        wlr_xdg_toplevel_set_activated(toplevel, true)
+                        store_u8(ptr_add(view, view_off(4)), flags | 2)
+                    }
+                } else if view_mapped(view) and view_ws_of(view) == current_ws and view_scratch_of(view) != 1 {
+                    wlr_xdg_toplevel_set_activated(toplevel, false)
+                    store_u8(ptr_add(view, view_off(4)), flags & 253)
+                }
+            } else {
+                xsurface = toplevel_of(view)
+                if view_id_of(view) == view_id {
+                    wlr_xwayland_surface_activate(xsurface, true)
+                } else if view_mapped(view) and view_ws_of(view) == current_ws and view_scratch_of(view) != 1 {
+                    wlr_xwayland_surface_activate(xsurface, false)
+                }
+            }
+            view = list_next(view)
+        }
+    }
+    focused_view = view_id
+    node = scene_node_of(target)
+    if node != null {
+        wlr_scene_node_raise_to_top(node)
+    }
+
+    surface = view_surface(target)
+    if surface != null {
+        phys = first_physical_keyboard()
+        if phys != null {
+            wlr_seat_set_keyboard(server_seat, phys)
+        }
+        keyboard = wlr_seat_get_keyboard(server_seat)
+        if keyboard != null {
+            wlr_seat_keyboard_notify_enter(server_seat, surface,
+                ptr_add(keyboard, c_offsetof("struct wlr_keyboard", "keycodes")),
+                load_i32(ptr_add(keyboard, c_offsetof("struct wlr_keyboard", "num_keycodes"))),
+                ptr_add(keyboard, c_offsetof("struct wlr_keyboard", "modifiers")))
+        } else {
+            wlr_seat_keyboard_notify_enter(server_seat, surface, null, 0, null)
+        }
+    }
+    ti_relay_focus(surface)
+    desktop_ext_update_focus_border()
+    hibiki_ipc_notify_window()
+}
+
+notify_unmap(view: ptr) {
+    if scratch_view == view_id_of(view) {
+        scratch_view = 0
+    }
+    // 退避・表示中の view が unmap されたらスクラッチパッド状態も戻す。
+    // 再 map 時に slot 1 が残ると永久に非表示・到達不能になるため。
+    if view_scratch_of(view) != 0 {
+        store_u8(ptr_add(view, view_off(26)), 0)
+    }
+    if not view_mapped(view) {
+        return
+    }
+    store_u8(ptr_add(view, view_off(3)), 0)
+    if focused_view == view_id_of(view) {
+        focused_view = 0
+        desktop_ext_update_focus_border()
+    }
+    fx_remove_view_shadow(view)
+    if g_on_unmap != null {
+        on_toplevel_unmap(view_id_of(view))
+    }
+}
+
+update_pointer_focus() bool {
+    cursor_x = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "x")))
+    cursor_y = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "y")))
+    node = wlr_scene_node_at(ptr_add(server_scene,
+            c_offsetof("struct wlr_scene", "tree") + c_offsetof("struct wlr_scene_tree", "node")),
+        cursor_x, cursor_y, pointer_scratch, ptr_add(pointer_scratch, c_sizeof("double")))
+    if node == null or not fx_node_is_buffer(node) {
+        last_pointer_surface = null
+        wlr_seat_pointer_notify_clear_focus(server_seat)
+        return false
+    }
+    if not wlr_scene_node_coords(node, coords_scratch, ptr_add(coords_scratch, c_sizeof("int"))) {
+        last_pointer_surface = null
+        wlr_seat_pointer_notify_clear_focus(server_seat)
+        return false
+    }
+    buffer = wlr_scene_buffer_from_node(node)
+    scene_surface = wlr_scene_surface_try_from_buffer(buffer)
+    if scene_surface == null {
+        last_pointer_surface = null
+        wlr_seat_pointer_notify_clear_focus(server_seat)
+        return false
+    }
+    surface = load_ptr(ptr_add(scene_surface, c_offsetof("struct wlr_scene_surface", "surface")))
+    last_pointer_surface = surface
+    last_pointer_ox = load_i32(coords_scratch)
+    last_pointer_oy = load_i32(ptr_add(coords_scratch, c_sizeof("int")))
+    wlr_seat_pointer_notify_enter(server_seat, surface,
+        load_f64(pointer_scratch), load_f64(ptr_add(pointer_scratch, c_sizeof("double"))))
+    return true
+}
+
+pointer_dispatch_motion(cx: float, cy: float, time: int) {
+    if pointer_buttons_down > 0 {
+        if server_seat != null and pointer_grab_surface != null {
+            focused_surf = load_ptr(ptr_add(server_seat, c_offsetof("struct wlr_seat", "pointer_state.focused_surface")))
+            if focused_surf == pointer_grab_surface {
+                wlr_seat_pointer_notify_motion(server_seat, time,
+                    cx - to_float(pointer_grab_ox),
+                    cy - to_float(pointer_grab_oy))
+            }
+        }
+        return
+    }
+    focus_follows_mouse_at(cx, cy)
+    if update_pointer_focus() {
+        wlr_seat_pointer_notify_motion(server_seat, time,
+            load_f64(pointer_scratch),
+            load_f64(ptr_add(pointer_scratch, c_sizeof("double"))))
+    }
+}
+
+pointer_dispatch_button(button: int, state: int, time: int) {
+    if state == c_const("WL_POINTER_BUTTON_STATE_PRESSED") {
+        if pointer_buttons_down == 0 {
+            if update_pointer_focus() {
+                pointer_grab_surface = last_pointer_surface
+                pointer_grab_ox = last_pointer_ox
+                pointer_grab_oy = last_pointer_oy
+            } else {
+                pointer_grab_surface = null
+            }
+        }
+        pointer_buttons_down = pointer_buttons_down + 1
+        wlr_seat_pointer_notify_button(server_seat, time, button, state)
+        return
+    }
+    wlr_seat_pointer_notify_button(server_seat, time, button, state)
+    if pointer_buttons_down > 0 {
+        pointer_buttons_down = pointer_buttons_down - 1
+    }
+    if pointer_buttons_down == 0 {
+        // フォーカスを別サーフェス（Waybar / 背景余白等）へ切り替える前に、
+        // ドラッグ元クライアントへボタン解放の wl_pointer.frame を確定送信する。
+        wlr_seat_pointer_notify_frame(server_seat)
+        pointer_grab_surface = null
+        cx = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "x")))
+        cy = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "y")))
+        focus_follows_mouse_at(cx, cy)
+        update_pointer_focus()
+    }
+}
+
+spawn_headless_outputs(backend: ptr) {
+    spec = env("HIBIKI_HEADLESS_OUTPUTS")
+    if spec == "" {
+        wlr_headless_add_output(backend, 1280, 720)
+        return
+    }
+    added = 0
+    for item in split(spec, ",") {
+        t = trim(item)
+        xp = str_find_char(t, "x", 0)
+        if xp > 0 and xp + 1 < len(t) {
+            ws = substr(t, 0, xp)
+            hs = config_rest(t, xp + 1)
+            if str_is_digits(ws) and str_is_digits(hs) and len(ws) <= 6 and len(hs) <= 6 {
+                w = to_int(ws)
+                h = to_int(hs)
+                if w > 0 and h > 0 {
+                    wlr_headless_add_output(backend, w, h)
+                    added = added + 1
+                }
+            }
+        }
+    }
+    if added == 0 {
+        wlr_headless_add_output(backend, 1280, 720)
+    }
+}
+
+setup_headless_output() {
+    backends = c_getenv("WLR_BACKENDS")
+    if backends == null {
+        return
+    }
+    if c_strstr(backends, "headless") == null {
+        return
+    }
+    if wlr_backend_is_multi(server_backend) {
+        wlr_multi_for_each_backend(server_backend, fn_ptr(add_headless_output), null)
+    } else if wlr_backend_is_headless(server_backend) {
+        spawn_headless_outputs(server_backend)
+    }
+}
+
+setup_server() int {
+    server_display = wl_display_create()
+    if server_display == null {
+        return -1
+    }
+    event_loop = wl_display_get_event_loop(server_display)
+    layer_kick_timer = wl_event_loop_add_timer(event_loop, fn_ptr(layer_kick_timer_handler), null)
+    if layer_kick_timer != null {
+        wl_event_source_timer_update(layer_kick_timer, 1000)
+    }
+
+    server_backend = wlr_backend_autocreate(event_loop, null)
+    if server_backend == null {
+        return -1
+    }
+    server_renderer = fx_create_renderer(server_backend)
+    if server_renderer == null {
+        return -1
+    }
+    wlr_renderer_init_wl_display(server_renderer, server_display)
+    server_allocator = wlr_allocator_autocreate(server_backend, server_renderer)
+    if server_allocator == null {
+        return -1
+    }
+
+    server_compositor = wlr_compositor_create(server_display, 6, server_renderer)
+    server_subcompositor = wlr_subcompositor_create(server_display)
+    server_data_device_manager = wlr_data_device_manager_create(server_display)
+    server_shm = wlr_shm_create_with_renderer(server_display, 1, server_renderer)
+    server_screencopy = wlr_screencopy_manager_v1_create(server_display)
+    server_output_layout = wlr_output_layout_create(server_display)
+    server_xdg_output_manager = wlr_xdg_output_manager_v1_create(server_display, server_output_layout)
+    server_scene = wlr_scene_create()
+    if server_compositor == null or server_subcompositor == null or server_data_device_manager == null or server_shm == null or server_output_layout == null or server_scene == null {
+        return -1
+    }
+    fx_init_scene(server_scene)
+    server_scene_layout = wlr_scene_attach_output_layout(server_scene, server_output_layout)
+    layer_shell_init(ptr_add(server_scene, c_offsetof("struct wlr_scene", "tree")))
+
+    server_xdg_shell = wlr_xdg_shell_create(server_display, 5)
+    if server_xdg_shell == null {
+        return -1
+    }
+    li_new_toplevel = sig_add(ptr_add(server_xdg_shell, c_offsetof("struct wlr_xdg_shell", "events.new_toplevel")), fn_ptr(new_toplevel_handler), null)
+    layer_shell_create_manager(server_display)
+    vkb_init(server_display)
+
+    server_cursor = wlr_cursor_create()
+    server_cursor_manager = wlr_xcursor_manager_create(null, desktop_ext_cursor_size())
+    if server_cursor == null or server_cursor_manager == null {
+        return -1
+    }
+    wlr_cursor_attach_output_layout(server_cursor, server_output_layout)
+    wlr_cursor_set_xcursor(server_cursor, server_cursor_manager, "default")
+
+    server_seat = wlr_seat_create(server_display, "seat0")
+    if server_seat == null {
+        return -1
+    }
+    desktop_ext_init(server_display, server_seat)
+    li_request_cursor = sig_add(ptr_add(server_seat, c_offsetof("struct wlr_seat", "events.request_set_cursor")), fn_ptr(request_cursor_handler), null)
+    li_cursor_motion = sig_add(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "events.motion")), fn_ptr(cursor_motion_handler), null)
+    li_cursor_motion_absolute = sig_add(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "events.motion_absolute")), fn_ptr(cursor_motion_absolute_handler), null)
+    li_cursor_button = sig_add(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "events.button")), fn_ptr(cursor_button_handler), null)
+    li_cursor_axis = sig_add(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "events.axis")), fn_ptr(cursor_axis_handler), null)
+    li_cursor_frame = sig_add(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "events.frame")), fn_ptr(cursor_frame_handler), null)
+
+    server_text_input_manager = wlr_text_input_manager_v3_create(server_display)
+    if server_text_input_manager != null {
+        li_ti_new = sig_add(ptr_add(server_text_input_manager, c_offsetof("struct wlr_text_input_manager_v3", "events.text_input")), fn_ptr(new_text_input_handler), null)
+    }
+    server_input_method_manager = wlr_input_method_manager_v2_create(server_display)
+    if server_input_method_manager != null {
+        li_im_new = sig_add(ptr_add(server_input_method_manager, c_offsetof("struct wlr_input_method_manager_v2", "events.input_method")), fn_ptr(new_input_method_handler), null)
+    }
+
+    li_new_output = sig_add(ptr_add(server_backend, c_offsetof("struct wlr_backend", "events.new_output")), fn_ptr(new_output_handler), null)
+    li_new_input = sig_add(ptr_add(server_backend, c_offsetof("struct wlr_backend", "events.new_input")), fn_ptr(new_input_handler), null)
+
+    if not wlr_backend_start(server_backend) {
+        return -1
+    }
+
+    if wl_list_empty(ptr_add(server_output_layout, c_offsetof("struct wlr_output_layout", "outputs"))) != 0 {
+        setup_headless_output()
+    }
+
+    socket_name = wl_display_add_socket_auto(server_display)
+    if socket_name == null {
+        return -1
+    }
+
+    wl_event_loop_add_signal(event_loop, c_const("SIGINT"), fn_ptr(signal_handler), server_display)
+    wl_event_loop_add_signal(event_loop, c_const("SIGTERM"), fn_ptr(signal_handler), server_display)
+
+    if env("HIBIKI_NO_XWAYLAND") != "1" {
+        server_xwayland = wlr_xwayland_create(server_display, server_compositor, true)
+        if server_xwayland != null {
+            li_xwayland_new_surface = sig_add(ptr_add(server_xwayland, c_offsetof("struct wlr_xwayland", "events.new_surface")), fn_ptr(new_xwayland_surface_handler), null)
+            li_xwayland_ready = sig_add(ptr_add(server_xwayland, c_offsetof("struct wlr_xwayland", "events.ready")), fn_ptr(xwayland_ready_handler), null)
+            display_name = load_ptr(ptr_add(server_xwayland, c_offsetof("struct wlr_xwayland", "display_name")))
+            if display_name != null {
+                c_setenv("DISPLAY", display_name, 1)
+                xwayland_display = env("DISPLAY")
+            }
+        }
+    }
+
+    return 0
+}
+
+destroy_listeners() {
+    desktop_ext_destroy_listeners()
+    vkb_destroy_listeners()
+    layer_shell_destroy_listeners()
+    if server_xdg_shell != null {
+        li_remove(li_new_toplevel)
+    }
+    if server_text_input_manager != null {
+        li_remove(li_ti_new)
+    }
+    if server_input_method_manager != null {
+        li_remove(li_im_new)
+    }
+    if server_xwayland != null {
+        li_remove(li_xwayland_new_surface)
+        li_remove(li_xwayland_ready)
+    }
+    if server_backend != null {
+        li_remove(li_new_output)
+        li_remove(li_new_input)
+    }
+    if server_seat != null {
+        li_remove(li_request_cursor)
+    }
+    if server_cursor != null {
+        li_remove(li_cursor_motion)
+        li_remove(li_cursor_motion_absolute)
+        li_remove(li_cursor_button)
+        li_remove(li_cursor_axis)
+        li_remove(li_cursor_frame)
+    }
+
+    keyboard = list_next(keyboards_head)
+    while keyboard != keyboards_head {
+        next = list_next(keyboard)
+        li_remove(load_ptr(ptr_add(keyboard, keyboard_off(1))))
+        li_remove(load_ptr(ptr_add(keyboard, keyboard_off(2))))
+        li_remove(load_ptr(ptr_add(keyboard, keyboard_off(3))))
+        wl_list_remove(keyboard)
+        c_free(keyboard)
+        keyboard = next
+    }
+
+    output = list_next(outputs_head)
+    while output != outputs_head {
+        next = list_next(output)
+        li_remove(load_ptr(ptr_add(output, output_off(1))))
+        li_remove(load_ptr(ptr_add(output, output_off(2))))
+        wl_list_remove(output)
+        c_free(output)
+        output = next
+    }
+}
+
+// ---- リスナーハンドラ ----
+
+view_map_handler(li: ptr, data: ptr) {
+    view = li_owner(li)
+    if view_mapped(view) {
+        return
+    }
+    store_u8(ptr_add(view, view_off(3)), 1)
+    if view_type_of(view) != 0 {
+        xsurface = toplevel_of(view)
+        if load_u8(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "override_redirect"))) != 0 {
+            store_i32(ptr_add(view, view_off(20)), 2)
+            store_u8(ptr_add(view, view_off(14)), 1)
+        }
+    }
+    if focused_view == 0 {
+        store_u8(ptr_add(view, view_off(4)),
+            load_u8(ptr_add(view, view_off(4))) | 2)
+    }
+    apply_view_visibility(view)
+    if g_on_map != null {
+        on_toplevel_map(view_id_of(view))
+    } else {
+        focus_view(view_id_of(view))
+    }
+}
+
+view_unmap_handler(li: ptr, data: ptr) {
+    notify_unmap(li_owner(li))
+}
+
+view_destroy_handler(li: ptr, data: ptr) {
+    view = li_owner(li)
+    notify_unmap(view)
+    li_remove(load_ptr(ptr_add(view, view_off(9))))
+    li_remove(load_ptr(ptr_add(view, view_off(10))))
+    li_remove(li)
+    li_remove(load_ptr(ptr_add(view, view_off(12))))
+    wl_list_remove(view)
+    c_free(view)
+}
+
+view_commit_handler(li: ptr, data: ptr) {
+    view = li_owner(li)
+    if view_type_of(view) != 0 {
+        return
+    }
+    if load_u8(ptr_add(view, view_off(4))) != 0 {
+        return
+    }
+    toplevel = toplevel_of(view)
+    base = load_ptr(ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "base")))
+    if load_u8(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "initialized"))) == 0 {
+        return
+    }
+    store_u8(ptr_add(view, view_off(4)), load_u8(ptr_add(view, view_off(4))) | 1)
+    width = output_width()
+    height = output_height()
+    if width <= 0 {
+        width = 1280
+    }
+    if height <= 0 {
+        height = 720
+    }
+    old_w = load_i32(ptr_add(view, view_off(7)))
+    old_h = load_i32(ptr_add(view, view_off(8)))
+    store_i32(ptr_add(view, view_off(5)), 0)
+    store_i32(ptr_add(view, view_off(6)), 0)
+    store_i32(ptr_add(view, view_off(7)), width)
+    store_i32(ptr_add(view, view_off(8)), height)
+    if old_w != width or old_h != height {
+        wlr_xdg_toplevel_set_size(toplevel, width, height)
+    }
+}
+
+new_toplevel_handler(li: ptr, data: ptr) {
+    toplevel = data
+    view = c_calloc(1, view_off(27))
+    if view == null {
+        return
+    }
+    store_ptr(ptr_add(view, view_off(0)), toplevel)
+    next_view_id = next_view_id + 1
+    store_i64(ptr_add(view, view_off(2)), next_view_id)
+    store_i32(ptr_add(view, view_off(13)), current_ws)
+    store_i32(ptr_add(view, view_off(20)), 0)
+    surface = surface_of_toplevel(toplevel)
+    base = load_ptr(ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "base")))
+    scene_tree = wlr_scene_xdg_surface_create(views_tree, base)
+    if base != null and scene_tree != null {
+        store_ptr(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "data")), scene_tree)
+    }
+    store_ptr(ptr_add(view, view_off(1)), scene_tree)
+    desktop_ext_attach_toplevel(view, toplevel)
+
+    store_ptr(ptr_add(view, view_off(9)), sig_add(ptr_add(surface, c_offsetof("struct wlr_surface", "events.map")), fn_ptr(view_map_handler), view))
+    store_ptr(ptr_add(view, view_off(10)), sig_add(ptr_add(surface, c_offsetof("struct wlr_surface", "events.unmap")), fn_ptr(view_unmap_handler), view))
+    store_ptr(ptr_add(view, view_off(11)), sig_add(ptr_add(surface, c_offsetof("struct wlr_surface", "events.destroy")), fn_ptr(view_destroy_handler), view))
+    store_ptr(ptr_add(view, view_off(12)), sig_add(ptr_add(surface, c_offsetof("struct wlr_surface", "events.commit")), fn_ptr(view_commit_handler), view))
+
+    wl_list_insert(load_ptr(ptr_add(views_head, c_offsetof("struct wl_list", "prev"))), view)
+}
+
+load_i16(p: ptr) int {
+    lo = load_u8(p)
+    hi = load_u8(ptr_add(p, 1))
+    value = lo + hi * 256
+    if value >= 32768 {
+        value = value - 65536
+    }
+    return value
+}
+
+load_u16(p: ptr) int {
+    return load_u8(p) + load_u8(ptr_add(p, 1)) * 256
+}
+
+xwayland_surface_clear_scene(view: ptr, destroy_node: bool) {
+    if destroy_node {
+        node = scene_node_of(view)
+        if node != null {
+            wlr_scene_node_destroy(node)
+        }
+    }
+    store_ptr(ptr_add(view, view_off(9)), null)
+    store_ptr(ptr_add(view, view_off(10)), null)
+    store_ptr(ptr_add(view, view_off(11)), null)
+    store_ptr(ptr_add(view, view_off(12)), null)
+    store_ptr(ptr_add(view, view_off(1)), null)
+}
+
+xwayland_surface_destroy_handler(li: ptr, data: ptr) {
+    view = li_owner(li)
+    li_remove(li)
+    store_ptr(ptr_add(view, view_off(9)), null)
+    store_ptr(ptr_add(view, view_off(10)), null)
+    store_ptr(ptr_add(view, view_off(11)), null)
+    store_ptr(ptr_add(view, view_off(12)), null)
+    store_ptr(ptr_add(view, view_off(1)), null)
+}
+
+xwayland_associate_handler(li: ptr, data: ptr) {
+    view = li_owner(li)
+    if load_ptr(ptr_add(view, view_off(1))) != null {
+        return
+    }
+    xsurface = load_ptr(ptr_add(view, view_off(0)))
+    surface = load_ptr(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "surface")))
+    if surface == null {
+        return
+    }
+    scene_surface = wlr_scene_surface_create(views_tree, surface)
+    if scene_surface == null {
+        return
+    }
+    store_ptr(ptr_add(view, view_off(1)), scene_surface)
+    node = scene_node_of(view)
+    if node != null {
+        wlr_scene_node_set_position(node,
+            load_i16(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "x"))),
+            load_i16(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "y"))))
+    }
+    store_ptr(ptr_add(view, view_off(9)), sig_add(ptr_add(surface, c_offsetof("struct wlr_surface", "events.map")), fn_ptr(view_map_handler), view))
+    store_ptr(ptr_add(view, view_off(10)), sig_add(ptr_add(surface, c_offsetof("struct wlr_surface", "events.unmap")), fn_ptr(view_unmap_handler), view))
+    store_ptr(ptr_add(view, view_off(11)), sig_add(ptr_add(surface, c_offsetof("struct wlr_surface", "events.destroy")), fn_ptr(xwayland_surface_destroy_handler), view))
+    store_ptr(ptr_add(view, view_off(12)), sig_add(ptr_add(surface, c_offsetof("struct wlr_surface", "events.commit")), fn_ptr(view_commit_handler), view))
+}
+
+xwayland_dissociate_handler(li: ptr, data: ptr) {
+    view = li_owner(li)
+    if load_ptr(ptr_add(view, view_off(1))) == null {
+        return
+    }
+    if view_mapped(view) {
+        notify_unmap(view)
+    }
+    li_remove(load_ptr(ptr_add(view, view_off(9))))
+    li_remove(load_ptr(ptr_add(view, view_off(10))))
+    li_remove(load_ptr(ptr_add(view, view_off(11))))
+    li_remove(load_ptr(ptr_add(view, view_off(12))))
+    xwayland_surface_clear_scene(view, true)
+}
+
+xwayland_request_configure_handler(li: ptr, data: ptr) {
+    view = li_owner(li)
+    xsurface = load_ptr(ptr_add(view, view_off(0)))
+    event = data
+    x = load_i16(ptr_add(event, c_offsetof("struct wlr_xwayland_surface_configure_event", "x")))
+    y = load_i16(ptr_add(event, c_offsetof("struct wlr_xwayland_surface_configure_event", "y")))
+    w = load_u16(ptr_add(event, c_offsetof("struct wlr_xwayland_surface_configure_event", "width")))
+    h = load_u16(ptr_add(event, c_offsetof("struct wlr_xwayland_surface_configure_event", "height")))
+    if view_floating_of(view) {
+        store_i32(ptr_add(view, view_off(5)), x)
+        store_i32(ptr_add(view, view_off(6)), y)
+        store_i32(ptr_add(view, view_off(7)), w)
+        store_i32(ptr_add(view, view_off(8)), h)
+        node = scene_node_of(view)
+        if node != null {
+            wlr_scene_node_set_position(node, x, y)
+        }
+    }
+    wlr_xwayland_surface_configure(xsurface, x, y, w, h)
+}
+
+xwayland_map_request_handler(li: ptr, data: ptr) {
+    view = li_owner(li)
+    xsurface = load_ptr(ptr_add(view, view_off(0)))
+    wlr_xwayland_surface_configure(xsurface,
+        load_i16(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "x"))),
+        load_i16(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "y"))),
+        load_u16(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "width"))),
+        load_u16(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "height"))))
+}
+
+new_xwayland_surface_handler(li: ptr, data: ptr) {
+    xsurface = data
+    if xsurface == null {
+        return
+    }
+    view = c_calloc(1, view_off(27))
+    if view == null {
+        return
+    }
+    store_ptr(ptr_add(view, view_off(0)), xsurface)
+    next_view_id = next_view_id + 1
+    store_i64(ptr_add(view, view_off(2)), next_view_id)
+    store_i32(ptr_add(view, view_off(13)), current_ws)
+    if load_u8(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "override_redirect"))) != 0 {
+        store_i32(ptr_add(view, view_off(20)), 2)
+        store_u8(ptr_add(view, view_off(14)), 1)
+    } else {
+        store_i32(ptr_add(view, view_off(20)), 1)
+    }
+    store_ptr(ptr_add(view, view_off(21)), sig_add(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "events.destroy")), fn_ptr(xwayland_destroy_handler), view))
+    store_ptr(ptr_add(view, view_off(22)), sig_add(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "events.associate")), fn_ptr(xwayland_associate_handler), view))
+    store_ptr(ptr_add(view, view_off(23)), sig_add(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "events.dissociate")), fn_ptr(xwayland_dissociate_handler), view))
+    store_ptr(ptr_add(view, view_off(24)), sig_add(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "events.request_configure")), fn_ptr(xwayland_request_configure_handler), view))
+    store_ptr(ptr_add(view, view_off(25)), sig_add(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "events.map_request")), fn_ptr(xwayland_map_request_handler), view))
+    wl_list_insert(load_ptr(ptr_add(views_head, c_offsetof("struct wl_list", "prev"))), view)
+}
+
+xwayland_destroy_handler(li: ptr, data: ptr) {
+    view = li_owner(li)
+    notify_unmap(view)
+    if load_ptr(ptr_add(view, view_off(1))) != null {
+        li_remove(load_ptr(ptr_add(view, view_off(9))))
+        li_remove(load_ptr(ptr_add(view, view_off(10))))
+        li_remove(load_ptr(ptr_add(view, view_off(11))))
+        li_remove(load_ptr(ptr_add(view, view_off(12))))
+        xwayland_surface_clear_scene(view, true)
+    }
+    li_remove(load_ptr(ptr_add(view, view_off(22))))
+    li_remove(load_ptr(ptr_add(view, view_off(23))))
+    li_remove(load_ptr(ptr_add(view, view_off(24))))
+    li_remove(load_ptr(ptr_add(view, view_off(25))))
+    li_remove(li)
+    wl_list_remove(view)
+    c_free(view)
+}
+
+xwayland_ready_handler(li: ptr, data: ptr) {
+    if server_xwayland != null {
+        wlr_xwayland_set_seat(server_xwayland, server_seat)
+    }
+}
+
+output_frame_handler(li: ptr, data: ptr) {
+    output = li_owner(li)
+    scene_output = wlr_scene_get_scene_output(server_scene, load_ptr(ptr_add(output, output_off(0))))
+    if scene_output == null {
+        return
+    }
+    wlr_scene_output_commit(scene_output, null)
+    c_clock_gettime(c_const("CLOCK_MONOTONIC"), timespec_scratch)
+    wlr_scene_output_send_frame_done(scene_output, timespec_scratch)
+}
+
+output_destroy_handler(li: ptr, data: ptr) {
+    output = li_owner(li)
+    li_remove(load_ptr(ptr_add(output, output_off(1))))
+    li_remove(li)
+    wl_list_remove(output)
+    c_free(output)
+}
+
+new_output_handler(li: ptr, data: ptr) {
+    wlr_output = data
+    wlr_output_init_render(wlr_output, server_allocator, server_renderer)
+
+    state = c_calloc(1, c_sizeof("struct wlr_output_state"))
+    wlr_output_state_init(state)
+    wlr_output_state_set_enabled(state, true)
+    mode = wlr_output_preferred_mode(wlr_output)
+    if mode != null {
+        wlr_output_state_set_mode(state, mode)
+    }
+    wlr_output_commit_state(wlr_output, state)
+    wlr_output_state_finish(state)
+    c_free(state)
+
+    layout_output = wlr_output_layout_add_auto(server_output_layout, wlr_output)
+    scene_output = wlr_scene_output_create(server_scene, wlr_output)
+    if layout_output != null and scene_output != null {
+        wlr_scene_output_layout_add_output(server_scene_layout, layout_output, scene_output)
+    }
+    wlr_output_create_global(wlr_output, server_display)
+    layer_shell_output_ready()
+
+    scale_bits = load_i32(ptr_add(wlr_output, c_offsetof("struct wlr_output", "scale")))
+    store_i64(f64_scratch, scale_bits)
+    wlr_xcursor_manager_load(server_cursor_manager, load_f64(f64_scratch))
+    if wlr_output == wlr_output_layout_get_center_output(server_output_layout) {
+        w = load_i32(ptr_add(wlr_output, c_offsetof("struct wlr_output", "width")))
+        h = load_i32(ptr_add(wlr_output, c_offsetof("struct wlr_output", "height")))
+        wlr_cursor_warp_closest(server_cursor, null, to_float(w) / 2.0, to_float(h) / 2.0)
+    }
+
+    output = c_calloc(1, output_off(8))
+    if output == null {
+        return
+    }
+    store_ptr(ptr_add(output, output_off(0)), wlr_output)
+    store_ptr(ptr_add(output, output_off(1)), sig_add(ptr_add(wlr_output, c_offsetof("struct wlr_output", "events.frame")), fn_ptr(output_frame_handler), output))
+    store_ptr(ptr_add(output, output_off(2)), sig_add(ptr_add(wlr_output, c_offsetof("struct wlr_output", "events.destroy")), fn_ptr(output_destroy_handler), output))
+    wl_list_insert(load_ptr(ptr_add(outputs_head, c_offsetof("struct wl_list", "prev"))), output)
+    multi_output_apply_one(wlr_output)
+    multi_output_init_active_ws()
+    arrange_layers()
+}
+
+ti_send_state(ti: ptr) {
+    if current_input_method == null or ti == null {
+        return
+    }
+    text = load_ptr(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "current.surrounding.text")))
+    cursor = load_i32(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "current.surrounding.cursor")))
+    anchor = load_i32(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "current.surrounding.anchor")))
+    wlr_input_method_v2_send_surrounding_text(current_input_method, text, cursor, anchor)
+    wlr_input_method_v2_send_text_change_cause(current_input_method,
+        load_i32(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "current.text_change_cause"))))
+    wlr_input_method_v2_send_content_type(current_input_method,
+        load_i32(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "current.content_type.hint"))),
+        load_i32(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "current.content_type.purpose"))))
+}
+
+ti_relay_focus(surface: ptr) {
+    new_ti = null
+    rec = list_next(text_inputs_head)
+    while rec != text_inputs_head {
+        ti = load_ptr(ptr_add(rec, record_off(0)))
+        focused = load_ptr(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "focused_surface")))
+        if focused == surface and surface != null {
+            new_ti = ti
+        } else if focused != surface {
+            if focused != null {
+                if load_u8(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "current_enabled"))) != 0 {
+                    if current_input_method != null {
+                        wlr_input_method_v2_send_deactivate(current_input_method)
+                        ti_send_state(ti)
+                        wlr_input_method_v2_send_done(current_input_method)
+                    }
+                }
+                wlr_text_input_v3_send_leave(ti)
+            }
+            if surface != null {
+                ti_resource = load_ptr(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "resource")))
+                surface_resource = load_ptr(ptr_add(surface, c_offsetof("struct wlr_surface", "resource")))
+                if ti_resource != null and surface_resource != null and wl_resource_get_client(ti_resource) == wl_resource_get_client(surface_resource) {
+                    wlr_text_input_v3_send_enter(ti, surface)
+                    new_ti = ti
+                }
+            }
+        }
+        rec = list_next(rec)
+    }
+    ti_focused = new_ti
+    im_popup_update_all()
+}
+
+new_text_input_handler(li: ptr, data: ptr) {
+    ti = data
+    if ti == null or text_inputs_head == null {
+        return
+    }
+    rec = c_calloc(1, record_off(5))
+    if rec == null {
+        return
+    }
+    store_ptr(ptr_add(rec, record_off(0)), ti)
+    store_ptr(ptr_add(rec, record_off(1)), sig_add(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "events.enable")), fn_ptr(ti_enable_handler), ti))
+    store_ptr(ptr_add(rec, record_off(2)), sig_add(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "events.commit")), fn_ptr(ti_commit_handler), ti))
+    store_ptr(ptr_add(rec, record_off(3)), sig_add(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "events.disable")), fn_ptr(ti_disable_handler), ti))
+    store_ptr(ptr_add(rec, record_off(4)), sig_add(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "events.destroy")), fn_ptr(ti_destroy_handler), ti))
+    wl_list_insert(load_ptr(ptr_add(text_inputs_head, c_offsetof("struct wl_list", "prev"))), rec)
+    // すでにフォーカス中のクライアントが後から text_input_v3 を作った場合も enter を送る
+    if server_seat != null {
+        cur_surf = load_ptr(ptr_add(server_seat, c_offsetof("struct wlr_seat", "keyboard_state.focused_surface")))
+        if cur_surf != null {
+            ti_res = load_ptr(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "resource")))
+            surf_res = load_ptr(ptr_add(cur_surf, c_offsetof("struct wlr_surface", "resource")))
+            if ti_res != null and surf_res != null and wl_resource_get_client(ti_res) == wl_resource_get_client(surf_res) {
+                wlr_text_input_v3_send_enter(ti, cur_surf)
+                ti_focused = ti
+            }
+        }
+    }
+}
+
+ti_enable_handler(li: ptr, data: ptr) {
+    ti = li_owner(li)
+    if ti != ti_focused or current_input_method == null {
+        return
+    }
+    wlr_input_method_v2_send_activate(current_input_method)
+    ti_send_state(ti)
+    wlr_input_method_v2_send_done(current_input_method)
+    im_popup_update_all()
+}
+
+ti_commit_handler(li: ptr, data: ptr) {
+    ti = li_owner(li)
+    if ti != ti_focused or current_input_method == null {
+        return
+    }
+    if load_u8(ptr_add(ti, c_offsetof("struct wlr_text_input_v3", "current_enabled"))) == 0 {
+        return
+    }
+    ti_send_state(ti)
+    wlr_input_method_v2_send_done(current_input_method)
+    im_popup_update_all()
+}
+
+ti_disable_handler(li: ptr, data: ptr) {
+    ti = li_owner(li)
+    if ti != ti_focused or current_input_method == null {
+        return
+    }
+    wlr_input_method_v2_send_deactivate(current_input_method)
+    ti_send_state(ti)
+    wlr_input_method_v2_send_done(current_input_method)
+    im_popup_update_all()
+}
+
+ti_destroy_handler(li: ptr, data: ptr) {
+    ti = li_owner(li)
+    rec = null
+    cur = list_next(text_inputs_head)
+    while cur != text_inputs_head {
+        if load_ptr(ptr_add(cur, record_off(0))) == ti {
+            rec = cur
+            break
+        }
+        cur = list_next(cur)
+    }
+    if rec == null {
+        return
+    }
+    li_remove(load_ptr(ptr_add(rec, record_off(1))))
+    li_remove(load_ptr(ptr_add(rec, record_off(2))))
+    li_remove(load_ptr(ptr_add(rec, record_off(3))))
+    li_remove(li)
+    if ti_focused == ti {
+        ti_focused = null
+    }
+    wl_list_remove(rec)
+    c_free(rec)
+}
+
+new_input_method_handler(li: ptr, data: ptr) {
+    im = data
+    if im == null {
+        return
+    }
+    if current_input_method != null {
+        return
+    }
+    current_input_method = im
+    li_im_commit = sig_add(ptr_add(im, c_offsetof("struct wlr_input_method_v2", "events.commit")), fn_ptr(im_commit_handler), im)
+    li_im_grab_keyboard = sig_add(ptr_add(im, c_offsetof("struct wlr_input_method_v2", "events.grab_keyboard")), fn_ptr(im_grab_keyboard_handler), im)
+    li_im_destroy = sig_add(ptr_add(im, c_offsetof("struct wlr_input_method_v2", "events.destroy")), fn_ptr(im_destroy_handler), im)
+    im_popup_attach(im)
+    if ti_focused != null and load_u8(ptr_add(ti_focused, c_offsetof("struct wlr_text_input_v3", "current_enabled"))) != 0 {
+        wlr_input_method_v2_send_activate(current_input_method)
+        ti_send_state(ti_focused)
+        wlr_input_method_v2_send_done(current_input_method)
+    }
+}
+
+im_commit_handler(li: ptr, data: ptr) {
+    im = li_owner(li)
+    ti = ti_focused
+    if ti == null {
+        return
+    }
+    preedit = load_ptr(ptr_add(im, c_offsetof("struct wlr_input_method_v2", "current.preedit.text")))
+    if preedit != null {
+        wlr_text_input_v3_send_preedit_string(ti, preedit,
+            load_i32(ptr_add(im, c_offsetof("struct wlr_input_method_v2", "current.preedit.cursor_begin"))),
+            load_i32(ptr_add(im, c_offsetof("struct wlr_input_method_v2", "current.preedit.cursor_end"))))
+    }
+    commit_text = load_ptr(ptr_add(im, c_offsetof("struct wlr_input_method_v2", "current.commit_text")))
+    if commit_text != null {
+        wlr_text_input_v3_send_commit_string(ti, commit_text)
+    }
+    before = load_i32(ptr_add(im, c_offsetof("struct wlr_input_method_v2", "current.delete.before_length")))
+    after = load_i32(ptr_add(im, c_offsetof("struct wlr_input_method_v2", "current.delete.after_length")))
+    if before != 0 or after != 0 {
+        wlr_text_input_v3_send_delete_surrounding_text(ti, before, after)
+    }
+    wlr_text_input_v3_send_done(ti)
+}
+
+first_physical_keyboard() ptr {
+    if last_physical_kb != null {
+        return last_physical_kb
+    }
+    if keyboards_head == null {
+        return null
+    }
+    first = list_next(keyboards_head)
+    if first == keyboards_head {
+        return null
+    }
+    return load_ptr(ptr_add(first, keyboard_off(0)))
+}
+
+im_grab_active() bool {
+    // text_input_v3 を持つクライアントにフォーカスがある間だけ IME grab へ流す。
+    // 別ウィンドウへ移って ti_focused == null のときに残存 grab へ吸い込まれて入力不能になるのを防ぐ。
+    return im_grab != null and ti_focused != null
+}
+
+im_grab_keyboard_handler(li: ptr, data: ptr) {
+    grab = data
+    if grab == null {
+        return
+    }
+    im_grab = grab
+    li_grab_destroy = sig_add(ptr_add(grab, c_offsetof("struct wlr_input_method_keyboard_grab_v2", "events.destroy")), fn_ptr(grab_destroy_handler), grab)
+    keyboard = first_physical_keyboard()
+    if keyboard == null {
+        keyboard = wlr_seat_get_keyboard(server_seat)
+    }
+    if keyboard != null {
+        wlr_input_method_keyboard_grab_v2_set_keyboard(grab, keyboard)
+    }
+}
+
+grab_destroy_handler(li: ptr, data: ptr) {
+    grab = li_owner(li)
+    li_remove(li)
+    li_grab_destroy = null
+    if im_grab == grab {
+        im_grab = null
+    }
+    keyboard = load_ptr(ptr_add(grab, c_offsetof("struct wlr_input_method_keyboard_grab_v2", "keyboard")))
+    if keyboard != null {
+        wlr_seat_set_keyboard(server_seat, keyboard)
+        wlr_seat_keyboard_notify_modifiers(server_seat,
+            ptr_add(keyboard, c_offsetof("struct wlr_keyboard", "modifiers")))
+    }
+}
+
+im_destroy_handler(li: ptr, data: ptr) {
+    im = li_owner(li)
+    im_popup_detach()
+    li_remove(li_im_commit)
+    li_remove(li_im_grab_keyboard)
+    li_remove(li)
+    li_im_commit = null
+    li_im_grab_keyboard = null
+    li_im_destroy = null
+    if current_input_method == im {
+        current_input_method = null
+    }
+}
+
+dispatch_keyboard_key(keycode: int, state: int, time: int) {
+    if im_grab_active() {
+        wlr_input_method_keyboard_grab_v2_send_key(im_grab, time, keycode, state)
+    } else {
+        wlr_seat_keyboard_notify_key(server_seat, time, keycode, state)
+    }
+}
+
+keyboard_key_handler(li: ptr, data: ptr) {
+    keyboard = li_owner(li)
+    wlr_keyboard = load_ptr(ptr_add(keyboard, keyboard_off(0)))
+    last_physical_kb = wlr_keyboard
+    event = data
+    sym = xkb_state_key_get_one_sym(load_ptr(ptr_add(wlr_keyboard, c_offsetof("struct wlr_keyboard", "xkb_state"))),
+        load_i32(ptr_add(event, c_offsetof("struct wlr_keyboard_key_event", "keycode"))) + 8)
+    // Shift(1) | Ctrl(4) | Alt(8) | Mod4(64) = 77 のみ抽出（CapsLock/NumLock のロックビットを除外）
+    mods = wlr_keyboard_get_modifiers(wlr_keyboard) & 77
+    pressed = 0
+    if load_i32(ptr_add(event, c_offsetof("struct wlr_keyboard_key_event", "state"))) == c_const("WL_KEYBOARD_KEY_STATE_PRESSED") {
+        pressed = 1
+    }
+    handled = false
+    if g_on_key != null {
+        handled = on_key(mods, sym, pressed != 0)
+    }
+    if not handled {
+        if im_grab_active() {
+            if load_ptr(ptr_add(im_grab, c_offsetof("struct wlr_input_method_keyboard_grab_v2", "keyboard"))) != wlr_keyboard {
+                wlr_input_method_keyboard_grab_v2_set_keyboard(im_grab, wlr_keyboard)
+            }
+        } else if server_seat != null {
+            wlr_seat_set_keyboard(server_seat, wlr_keyboard)
+        }
+        dispatch_keyboard_key(
+            load_i32(ptr_add(event, c_offsetof("struct wlr_keyboard_key_event", "keycode"))),
+            load_i32(ptr_add(event, c_offsetof("struct wlr_keyboard_key_event", "state"))),
+            load_i32(ptr_add(event, c_offsetof("struct wlr_keyboard_key_event", "time_msec"))))
+    }
+}
+
+keyboard_modifiers_handler(li: ptr, data: ptr) {
+    keyboard = li_owner(li)
+    wlr_keyboard = load_ptr(ptr_add(keyboard, keyboard_off(0)))
+    last_physical_kb = wlr_keyboard
+    mods = ptr_add(wlr_keyboard, c_offsetof("struct wlr_keyboard", "modifiers"))
+    if im_grab_active() {
+        if load_ptr(ptr_add(im_grab, c_offsetof("struct wlr_input_method_keyboard_grab_v2", "keyboard"))) != wlr_keyboard {
+            wlr_input_method_keyboard_grab_v2_set_keyboard(im_grab, wlr_keyboard)
+        }
+        wlr_input_method_keyboard_grab_v2_send_modifiers(im_grab, mods)
+    } else {
+        if server_seat != null {
+            wlr_seat_set_keyboard(server_seat, wlr_keyboard)
+        }
+        wlr_seat_keyboard_notify_modifiers(server_seat, mods)
+    }
+}
+
+keyboard_destroy_handler(li: ptr, data: ptr) {
+    keyboard = li_owner(li)
+    if last_physical_kb == load_ptr(ptr_add(keyboard, keyboard_off(0))) {
+        last_physical_kb = null
+    }
+    li_remove(load_ptr(ptr_add(keyboard, keyboard_off(1))))
+    li_remove(load_ptr(ptr_add(keyboard, keyboard_off(2))))
+    li_remove(li)
+    wl_list_remove(keyboard)
+    c_free(keyboard)
+    if keyboard_count > 0 {
+        keyboard_count = keyboard_count - 1
+    }
+}
+
+new_input_handler(li: ptr, data: ptr) {
+    device = data
+    device_type = load_i32(ptr_add(device, c_offsetof("struct wlr_input_device", "type")))
+    if device_type == c_const("WLR_INPUT_DEVICE_KEYBOARD") {
+        wlr_keyboard = wlr_keyboard_from_input_device(device)
+        context = xkb_context_new(c_const("XKB_CONTEXT_NO_FLAGS"))
+        if context != null {
+            rules = c_calloc(1, c_sizeof("struct xkb_rule_names"))
+            keymap = xkb_keymap_new_from_names(context, rules, c_const("XKB_KEYMAP_COMPILE_NO_FLAGS"))
+            if keymap != null {
+                wlr_keyboard_set_keymap(wlr_keyboard, keymap)
+                xkb_keymap_unref(keymap)
+            }
+            xkb_context_unref(context)
+            c_free(rules)
+            wlr_keyboard_set_repeat_info(wlr_keyboard, 25, 600)
+
+            keyboard = c_calloc(1, keyboard_off(4))
+            if keyboard != null {
+                store_ptr(ptr_add(keyboard, keyboard_off(0)), wlr_keyboard)
+                store_ptr(ptr_add(keyboard, keyboard_off(1)), sig_add(ptr_add(wlr_keyboard, c_offsetof("struct wlr_keyboard", "events.key")), fn_ptr(keyboard_key_handler), keyboard))
+                store_ptr(ptr_add(keyboard, keyboard_off(2)), sig_add(ptr_add(wlr_keyboard, c_offsetof("struct wlr_keyboard", "events.modifiers")), fn_ptr(keyboard_modifiers_handler), keyboard))
+                store_ptr(ptr_add(keyboard, keyboard_off(3)), sig_add(ptr_add(device, c_offsetof("struct wlr_input_device", "events.destroy")), fn_ptr(keyboard_destroy_handler), keyboard))
+                wl_list_insert(load_ptr(ptr_add(keyboards_head, c_offsetof("struct wl_list", "prev"))), keyboard)
+                keyboard_count = keyboard_count + 1
+                wlr_seat_set_keyboard(server_seat, wlr_keyboard)
+                if im_grab != null {
+                    wlr_input_method_keyboard_grab_v2_set_keyboard(im_grab, wlr_keyboard)
+                }
+            }
+        }
+    } else if device_type == c_const("WLR_INPUT_DEVICE_POINTER") {
+        desktop_ext_configure_pointer(device)
+        wlr_cursor_attach_input_device(server_cursor, device)
+        pointer_count = pointer_count + 1
+    }
+
+    capabilities = 0
+    if pointer_count > 0 {
+        capabilities = capabilities | c_const("WL_SEAT_CAPABILITY_POINTER")
+    }
+    if keyboard_count > 0 {
+        capabilities = capabilities | c_const("WL_SEAT_CAPABILITY_KEYBOARD")
+    }
+    wlr_seat_set_capabilities(server_seat, capabilities)
+}
+
+focus_follows_mouse_at(cx: float, cy: float) {
+    if drag_mode != 0 or focused_layer != null {
+        return
+    }
+    view = view_at(cx, cy)
+    if view != null {
+        vid = view_id_of(view)
+        if vid != focused_view {
+            focus_view(vid)
+        }
+        return
+    }
+    multi_output_sync_ws_at_cursor()
+}
+
+cursor_motion_handler(li: ptr, data: ptr) {
+    event = data
+    pointer = load_ptr(ptr_add(event, c_offsetof("struct wlr_pointer_motion_event", "pointer")))
+    wlr_cursor_move(server_cursor, ptr_add(pointer, c_offsetof("struct wlr_pointer", "base")),
+        load_f64(ptr_add(event, c_offsetof("struct wlr_pointer_motion_event", "delta_x"))),
+        load_f64(ptr_add(event, c_offsetof("struct wlr_pointer_motion_event", "delta_y"))))
+    cx = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "x")))
+    cy = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "y")))
+    if wm_handle_motion(cx, cy) {
+        return
+    }
+    pointer_dispatch_motion(cx, cy,
+        load_i32(ptr_add(event, c_offsetof("struct wlr_pointer_motion_event", "time_msec"))))
+}
+
+cursor_motion_absolute_handler(li: ptr, data: ptr) {
+    event = data
+    pointer = load_ptr(ptr_add(event, c_offsetof("struct wlr_pointer_motion_absolute_event", "pointer")))
+    wlr_cursor_warp_absolute(server_cursor, ptr_add(pointer, c_offsetof("struct wlr_pointer", "base")),
+        load_f64(ptr_add(event, c_offsetof("struct wlr_pointer_motion_absolute_event", "x"))),
+        load_f64(ptr_add(event, c_offsetof("struct wlr_pointer_motion_absolute_event", "y"))))
+    cx = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "x")))
+    cy = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "y")))
+    if wm_handle_motion(cx, cy) {
+        return
+    }
+    pointer_dispatch_motion(cx, cy,
+        load_i32(ptr_add(event, c_offsetof("struct wlr_pointer_motion_absolute_event", "time_msec"))))
+}
+
+cursor_button_handler(li: ptr, data: ptr) {
+    event = data
+    button = load_i32(ptr_add(event, c_offsetof("struct wlr_pointer_button_event", "button")))
+    state = load_i32(ptr_add(event, c_offsetof("struct wlr_pointer_button_event", "state")))
+    pressed = state == c_const("WL_POINTER_BUTTON_STATE_PRESSED")
+    mods = 0
+    keyboard = wlr_seat_get_keyboard(server_seat)
+    if keyboard != null {
+        mods = wlr_keyboard_get_modifiers(keyboard) & 77
+    }
+    cx = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "x")))
+    cy = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "y")))
+    if wm_handle_button(button, pressed, mods, cx, cy) {
+        return
+    }
+    pointer_dispatch_button(button, state,
+        load_i32(ptr_add(event, c_offsetof("struct wlr_pointer_button_event", "time_msec"))))
+}
+
+cursor_axis_handler(li: ptr, data: ptr) {
+    event = data
+    wlr_seat_pointer_notify_axis(server_seat,
+        load_i32(ptr_add(event, c_offsetof("struct wlr_pointer_axis_event", "time_msec"))),
+        load_i32(ptr_add(event, c_offsetof("struct wlr_pointer_axis_event", "orientation"))),
+        load_f64(ptr_add(event, c_offsetof("struct wlr_pointer_axis_event", "delta"))),
+        load_i32(ptr_add(event, c_offsetof("struct wlr_pointer_axis_event", "delta_discrete"))),
+        load_i32(ptr_add(event, c_offsetof("struct wlr_pointer_axis_event", "source"))),
+        load_i32(ptr_add(event, c_offsetof("struct wlr_pointer_axis_event", "relative_direction"))))
+}
+
+cursor_frame_handler(li: ptr, data: ptr) {
+    wlr_seat_pointer_notify_frame(server_seat)
+}
+
+request_cursor_handler(li: ptr, data: ptr) {
+    event = data
+    focused = load_ptr(ptr_add(server_seat, c_offsetof("struct wlr_seat", "pointer_state.focused_client")))
+    if focused == load_ptr(ptr_add(event, c_offsetof("struct wlr_seat_pointer_request_set_cursor_event", "seat_client"))) {
+        wlr_cursor_set_surface(server_cursor,
+            load_ptr(ptr_add(event, c_offsetof("struct wlr_seat_pointer_request_set_cursor_event", "surface"))),
+            load_i32(ptr_add(event, c_offsetof("struct wlr_seat_pointer_request_set_cursor_event", "hotspot_x"))),
+            load_i32(ptr_add(event, c_offsetof("struct wlr_seat_pointer_request_set_cursor_event", "hotspot_y"))))
+    }
+}
+
+signal_handler(sig: int, data: ptr) int {
+    wl_display_terminate(data)
+    return 0
+}
+
+layer_kick_timer_handler(data: ptr) int {
+    arrange_layers()
+    if layer_kick_timer != null {
+        wl_event_source_timer_update(layer_kick_timer, 1000)
+    }
+    return 0
+}
+
+add_headless_output(backend: ptr, data: ptr) {
+    if wlr_backend_is_headless(backend) {
+        spawn_headless_outputs(backend)
+    }
+}
+
+// ---- ポインタ操作（実ハンドラと制御ソケットの共通経路） ----
+
+wm_handle_button(button: int, pressed: bool, mods: int, cx: float, cy: float) bool {
+    if drag_mode != 0 {
+        if not pressed and button == drag_button {
+            drag_mode = 0
+            drag_view = null
+        }
+        return true
+    }
+    if pressed and button == c_const("BTN_LEFT") and (mods & 64) == 0 {
+        layer = layer_at(cx, cy)
+        if layer != null {
+            if layer_interactivity(layer) != layer_kb_none() {
+                layer_focus(layer)
+            }
+            return false
+        }
+        if focused_layer != null {
+            if layer_interactivity(focused_layer) != layer_kb_exclusive() {
+                layer_focus(null)
+            }
+        }
+    }
+    if pressed and (mods & 64) != 0 and button == c_const("BTN_LEFT") {
+        view = view_at(cx, cy)
+        if view == null {
+            return false
+        }
+        id = view_id_of(view)
+        focus_view(id)
+        if not view_floating_of(view) {
+            hibiki_set_floating(id, true)
+            retile()
+        }
+        wlr_scene_node_raise_to_top(scene_node_of(view))
+        drag_mode = 1
+        drag_button = button
+        drag_view = view
+        drag_start_cx = cx
+        drag_start_cy = cy
+        drag_start_x = load_i32(ptr_add(view, view_off(5)))
+        drag_start_y = load_i32(ptr_add(view, view_off(6)))
+        drag_start_w = load_i32(ptr_add(view, view_off(7)))
+        drag_start_h = load_i32(ptr_add(view, view_off(8)))
+        return true
+    }
+    if pressed and (mods & 64) != 0 and button == c_const("BTN_RIGHT") {
+        view = view_at(cx, cy)
+        if view != null and view_floating_of(view) {
+            id = view_id_of(view)
+            focus_view(id)
+            wlr_scene_node_raise_to_top(scene_node_of(view))
+            drag_mode = 2
+            drag_button = button
+            drag_view = view
+            drag_start_cx = cx
+            drag_start_cy = cy
+            drag_start_x = load_i32(ptr_add(view, view_off(5)))
+            drag_start_y = load_i32(ptr_add(view, view_off(6)))
+            drag_start_w = load_i32(ptr_add(view, view_off(7)))
+            drag_start_h = load_i32(ptr_add(view, view_off(8)))
+        }
+        return true
+    }
+    if pressed and button == c_const("BTN_LEFT") {
+        view = view_at(cx, cy)
+        if view != null {
+            focus_view(view_id_of(view))
+        }
+    }
+    return false
+}
+
+wm_handle_motion(cx: float, cy: float) bool {
+    if drag_mode == 0 {
+        return false
+    }
+    apply_drag(cx, cy)
+    return true
+}
+
+apply_drag(cx: float, cy: float) {
+    if drag_view == null {
+        return
+    }
+    id = view_id_of(drag_view)
+    dx = to_int(cx - drag_start_cx)
+    dy = to_int(cy - drag_start_cy)
+    if drag_mode == 1 {
+        w = load_i32(ptr_add(drag_view, view_off(7)))
+        h = load_i32(ptr_add(drag_view, view_off(8)))
+        hibiki_set_geometry(id,
+            move_drag_position(drag_start_x, dx),
+            move_drag_position(drag_start_y, dy), w, h)
+    } else if drag_mode == 2 {
+        x = load_i32(ptr_add(drag_view, view_off(5)))
+        y = load_i32(ptr_add(drag_view, view_off(6)))
+        hibiki_set_geometry(id, x, y,
+            resize_drag_extent(drag_start_w, dx),
+            resize_drag_extent(drag_start_h, dy))
+    }
+}
+
+// ---- 制御ソケット ----
+
+ctl_int_at(buf: ptr, pos: int) int {
+    p = pos
+    while load_u8(ptr_add(buf, p)) == 32 {
+        p = p + 1
+    }
+    sign = 1
+    if load_u8(ptr_add(buf, p)) == 45 {
+        sign = -1
+        p = p + 1
+    }
+    value = 0
+    c = load_u8(ptr_add(buf, p))
+    while c >= 48 and c <= 57 {
+        value = value * 10 + (c - 48)
+        p = p + 1
+        c = load_u8(ptr_add(buf, p))
+    }
+    return sign * value
+}
+
+ctl_int_end(buf: ptr, pos: int) int {
+    p = pos
+    while load_u8(ptr_add(buf, p)) == 32 {
+        p = p + 1
+    }
+    if load_u8(ptr_add(buf, p)) == 45 {
+        p = p + 1
+    }
+    c = load_u8(ptr_add(buf, p))
+    while c >= 48 and c <= 57 {
+        p = p + 1
+        c = load_u8(ptr_add(buf, p))
+    }
+    return p
+}
+
+ctl_print_views() {
+    view = list_next(views_head)
+    while view != views_head {
+        if view_mapped(view) {
+            id = view_id_of(view)
+            print("hibiki: view " + to_str(id)
+                + " ws " + to_str(view_ws_of(view))
+                + " float " + to_str(bool_to_int(view_floating_of(view)))
+                + " fullscreen " + to_str(bool_to_int(view_fullscreen_of(view)))
+                + " geom " + to_str(load_i32(ptr_add(view, view_off(5))))
+                + " " + to_str(load_i32(ptr_add(view, view_off(6))))
+                + " " + to_str(load_i32(ptr_add(view, view_off(7))))
+                + " " + to_str(load_i32(ptr_add(view, view_off(8)))))
+        }
+        view = list_next(view)
+    }
+    print("hibiki: focused " + to_str(focused_view))
+}
+
+bool_to_int(value: bool) int {
+    if value {
+        return 1
+    }
+    return 0
+}
+
+ctl_handler(fd: int, mask: int, data: ptr) int {
+    n = c_read(fd, ctl_buf, 255)
+    if n <= 0 {
+        return 0
+    }
+    store_u8(ptr_add(ctl_buf, n), 0)
+    if c_strncmp(ctl_buf, "key ", 4) == 0 {
+        mods = ctl_int_at(ctl_buf, 4) & 77
+        end = ctl_int_end(ctl_buf, 4)
+        keysym = ctl_int_at(ctl_buf, end)
+        if g_on_key != null {
+            on_key(mods, keysym, true)
+        }
+        print("hibiki: ctl key")
+        c_fflush(null)
+        return 0
+    }
+    if c_strncmp(ctl_buf, "mouse-press ", 12) == 0 {
+        button = ctl_int_at(ctl_buf, 12)
+        end = ctl_int_end(ctl_buf, 12)
+        mods = ctl_int_at(ctl_buf, end)
+        end = ctl_int_end(ctl_buf, end)
+        x = ctl_int_at(ctl_buf, end)
+        end = ctl_int_end(ctl_buf, end)
+        y = ctl_int_at(ctl_buf, end)
+        wm_handle_button(button, true, mods, to_float(x), to_float(y))
+        print("hibiki: ctl mouse-press")
+        c_fflush(null)
+        return 0
+    }
+    if c_strncmp(ctl_buf, "mouse-release ", 14) == 0 {
+        button = ctl_int_at(ctl_buf, 14)
+        end = ctl_int_end(ctl_buf, 14)
+        mods = ctl_int_at(ctl_buf, end)
+        end = ctl_int_end(ctl_buf, end)
+        x = ctl_int_at(ctl_buf, end)
+        end = ctl_int_end(ctl_buf, end)
+        y = ctl_int_at(ctl_buf, end)
+        wm_handle_button(button, false, mods, to_float(x), to_float(y))
+        print("hibiki: ctl mouse-release")
+        c_fflush(null)
+        return 0
+    }
+    if c_strncmp(ctl_buf, "mouse-motion ", 13) == 0 {
+        x = ctl_int_at(ctl_buf, 13)
+        end = ctl_int_end(ctl_buf, 13)
+        y = ctl_int_at(ctl_buf, end)
+        wm_handle_motion(to_float(x), to_float(y))
+        print("hibiki: ctl mouse-motion")
+        c_fflush(null)
+        return 0
+    }
+    if c_strncmp(ctl_buf, "pointer-move ", 13) == 0 {
+        x = ctl_int_at(ctl_buf, 13)
+        end = ctl_int_end(ctl_buf, 13)
+        y = ctl_int_at(ctl_buf, end)
+        if pointer_count == 0 and server_seat != null {
+            pointer_count = 1
+            caps = c_const("WL_SEAT_CAPABILITY_POINTER")
+            if keyboard_count > 0 {
+                caps = caps | c_const("WL_SEAT_CAPABILITY_KEYBOARD")
+            }
+            wlr_seat_set_capabilities(server_seat, caps)
+        }
+        if server_cursor != null {
+            wlr_cursor_warp_closest(server_cursor, null, to_float(x), to_float(y))
+            pointer_dispatch_motion(to_float(x), to_float(y), 0)
+            wlr_seat_pointer_notify_frame(server_seat)
+        }
+        print("hibiki: ctl pointer-move")
+        c_fflush(null)
+        return 0
+    }
+    if c_strncmp(ctl_buf, "pointer-button ", 15) == 0 {
+        button = ctl_int_at(ctl_buf, 15)
+        end = ctl_int_end(ctl_buf, 15)
+        state = ctl_int_at(ctl_buf, end)
+        if server_seat != null and server_cursor != null {
+            cx = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "x")))
+            cy = load_f64(ptr_add(server_cursor, c_offsetof("struct wlr_cursor", "y")))
+            if not wm_handle_button(button, state != 0, 0, cx, cy) {
+                pointer_dispatch_button(button, state, 0)
+                wlr_seat_pointer_notify_frame(server_seat)
+            }
+        }
+        print("hibiki: ctl pointer-button")
+        c_fflush(null)
+        return 0
+    }
+    if c_strncmp(ctl_buf, "rawkey ", 7) == 0 {
+        keycode = ctl_int_at(ctl_buf, 7)
+        end = ctl_int_end(ctl_buf, 7)
+        state = ctl_int_at(ctl_buf, end)
+        dispatch_keyboard_key(keycode, state, 0)
+        print("hibiki: ctl rawkey")
+        c_fflush(null)
+        return 0
+    }
+    if c_strncmp(ctl_buf, "scratch-list ", 13) == 0 {
+        end_pos = n
+        while end_pos > 13 {
+            ch = load_u8(ptr_add(ctl_buf, end_pos - 1))
+            if ch == 10 or ch == 13 or ch == 32 {
+                end_pos = end_pos - 1
+                store_u8(ptr_add(ctl_buf, end_pos), 0)
+            } else {
+                break
+            }
+        }
+        out_path = cstr_or_default(ptr_add(ctl_buf, 13), "")
+        if out_path != "" {
+            ctl_write_scratch_list(out_path)
+        }
+        print("hibiki: ctl scratch-list")
+        c_fflush(null)
+        return 0
+    }
+    if c_strncmp(ctl_buf, "scratch-show ", 13) == 0 {
+        sid = ctl_int_at(ctl_buf, 13)
+        if hibiki_show_scratchpad_id(sid) {
+            focus_view(sid)
+        }
+        print("hibiki: ctl scratch-show")
+        c_fflush(null)
+        return 0
+    }
+    if c_strncmp(ctl_buf, "info", 4) == 0 and load_u8(ptr_add(ctl_buf, 4)) == 0 {
+        ctl_print_views()
+        print("hibiki: ctl info")
+        c_fflush(null)
+    }
+    return 0
+}
+
+setup_ctl_socket() {
+    runtime = env("XDG_RUNTIME_DIR")
+    if runtime == "" {
+        return
+    }
+    path = runtime + "/hibiki-ctl." + to_str(c_getpid())
+    if len(path) + 1 > c_member_size("struct sockaddr_un", "sun_path") {
+        return
+    }
+    // Linux の AF_UNIX = 1 / SOCK_DGRAM = 2（sys/socket.h は
+    // bits/socket.h の柔軟配列メンバを cparse が扱えないため直接引かない）。
+    fd = c_socket(1, 2, 0)
+    if fd < 0 {
+        return
+    }
+    addr = c_calloc(1, c_sizeof("struct sockaddr_un"))
+    if addr == null {
+        c_close(fd)
+        return
+    }
+    family = 1
+    store_u8(ptr_add(addr, c_offsetof("struct sockaddr_un", "sun_family")), family % 256)
+    store_u8(ptr_add(addr, c_offsetof("struct sockaddr_un", "sun_family") + 1), (family / 256) % 256)
+    c_memcpy(ptr_add(addr, c_offsetof("struct sockaddr_un", "sun_path")), path, len(path) + 1)
+    bind_len = c_offsetof("struct sockaddr_un", "sun_path") + len(path) + 1
+    if c_bind(fd, addr, bind_len) == 0 {
+        loop = wl_display_get_event_loop(server_display)
+        wl_event_loop_add_fd(loop, fd, c_const("WL_EVENT_READABLE"), fn_ptr(ctl_handler), null)
+        ctl_fd = fd
+        ctl_socket_path = path
+        c_setenv_str("HIBIKI_CTL", path, 1)
+    } else {
+        c_close(fd)
+        ctl_socket_path = ""
+    }
+    c_free(addr)
+}
+
+// ---- 公開 API ----
+
+hibiki_init() str {
+    views_head = c_calloc(1, c_sizeof("struct wl_list"))
+    outputs_head = c_calloc(1, c_sizeof("struct wl_list"))
+    keyboards_head = c_calloc(1, c_sizeof("struct wl_list"))
+    text_inputs_head = c_calloc(1, c_sizeof("struct wl_list"))
+    f64_scratch = c_calloc(1, c_sizeof("double"))
+    timespec_scratch = c_calloc(1, c_sizeof("struct timespec"))
+    pointer_scratch = c_calloc(1, 2 * c_sizeof("double"))
+    ctl_buf = c_calloc(1, 256)
+    coords_scratch = c_calloc(1, 2 * c_sizeof("int"))
+    wl_list_init(views_head)
+    wl_list_init(outputs_head)
+    wl_list_init(keyboards_head)
+    wl_list_init(text_inputs_head)
+    next_view_id = 0
+    focused_view = 0
+    scratch_view = 0
+    pointer_count = 0
+    keyboard_count = 0
+    current_ws = 1
+    drag_mode = 0
+    drag_view = null
+    ctl_fd = 0
+    ctl_socket_path = ""
+    ti_focused = null
+    current_input_method = null
+    im_grab = null
+    last_physical_kb = null
+    xwayland_display = ""
+
+    if setup_server() != 0 {
+        if server_display != null {
+            destroy_listeners()
+            wl_display_destroy(server_display)
+            server_display = null
+        }
+        return ""
+    }
+
+    setup_ctl_socket()
+    hibiki_ipc_init()
+
+    c_setenv("WAYLAND_DISPLAY", socket_name, 1)
+    return env("WAYLAND_DISPLAY")
+}
+
+hibiki_set_callbacks(on_map: ptr, on_unmap: ptr, on_key: ptr) {
+    g_on_map = on_map
+    g_on_unmap = on_unmap
+    g_on_key = on_key
+}
+
+hibiki_run() int {
+    if server_display != null {
+        wl_display_run(server_display)
+    }
+    return 0
+}
+
+hibiki_destroy() {
+    fx_destroy_all()
+    hibiki_ipc_destroy()
+    if ctl_fd > 0 {
+        c_close(ctl_fd)
+        ctl_fd = 0
+    }
+    if ctl_socket_path != "" {
+        c_unlink(ctl_socket_path)
+        ctl_socket_path = ""
+    }
+    if server_display != null {
+        wl_display_destroy_clients(server_display)
+        destroy_listeners()
+        wl_display_destroy(server_display)
+        server_display = null
+    }
+}
+
+hibiki_terminate() {
+    if server_display != null {
+        wl_display_terminate(server_display)
+    }
+}
+
+hibiki_spawn(cmd: str) {
+    if cmd == "" {
+        return
+    }
+    pid = c_fork()
+    if pid == 0 {
+        c_execl("/bin/sh", "sh", "-c", cmd, null)
+        c_exit_now(127)
+    }
+}
+
+hibiki_view_count() int {
+    count = 0
+    view = list_next(views_head)
+    while view != views_head {
+        if view_mapped(view) and view_ws_of(view) == current_ws and view_scratch_of(view) != 1 {
+            count = count + 1
+        }
+        view = list_next(view)
+    }
+    return count
+}
+
+hibiki_view_id_at(index: int) int {
+    current = 0
+    view = list_next(views_head)
+    while view != views_head {
+        if view_mapped(view) and view_ws_of(view) == current_ws and view_scratch_of(view) != 1 {
+            if current == index {
+                return view_id_of(view)
+            }
+            current = current + 1
+        }
+        view = list_next(view)
+    }
+    return 0
+}
+
+hibiki_tile_count() int {
+    count = 0
+    view = list_next(views_head)
+    while view != views_head {
+        if view_mapped(view) and view_ws_of(view) == current_ws and not view_floating_of(view) and view_scratch_of(view) != 1 {
+            count = count + 1
+        }
+        view = list_next(view)
+    }
+    return count
+}
+
+hibiki_tile_id_at(index: int) int {
+    current = 0
+    view = list_next(views_head)
+    while view != views_head {
+        if view_mapped(view) and view_ws_of(view) == current_ws and not view_floating_of(view) and view_scratch_of(view) != 1 {
+            if current == index {
+                return view_id_of(view)
+            }
+            current = current + 1
+        }
+        view = list_next(view)
+    }
+    return 0
+}
+
+hibiki_current_workspace() int {
+    return current_ws
+}
+
+hibiki_switch_workspace(n: int) {
+    if n < 1 {
+        n = 1
+    }
+    if n > 10 {
+        n = 10
+    }
+    multi_output_activate_ws(n)
+    current_ws = n
+    apply_all_visibility()
+    multi_output_sync_usable(current_ws)
+    wlr_seat_pointer_clear_focus(server_seat)
+    hibiki_ipc_notify_workspace()
+}
+
+hibiki_clear_focus() {
+    focused_view = 0
+    if server_seat != null {
+        wlr_seat_keyboard_notify_clear_focus(server_seat)
+        wlr_seat_pointer_notify_clear_focus(server_seat)
+    }
+    ti_relay_focus(null)
+    desktop_ext_update_focus_border()
+    hibiki_ipc_notify_window()
+}
+
+hibiki_ctl_path() str {
+    return ctl_socket_path
+}
+
+hibiki_view_workspace(view_id: int) int {
+    view = find_view(view_id)
+    if view == null {
+        return 0
+    }
+    return view_ws_of(view)
+}
+
+hibiki_view_app_name(view_id: int) str {
+    view = find_view(view_id)
+    if view == null {
+        return ""
+    }
+    return view_app_name(view)
+}
+
+hibiki_set_view_workspace(view_id: int, n: int) {
+    view = find_view(view_id)
+    if view == null {
+        return
+    }
+    if n < 1 {
+        n = 1
+    }
+    if n > 10 {
+        n = 10
+    }
+    store_i32(ptr_add(view, view_off(13)), n)
+    apply_view_visibility(view)
+}
+
+hibiki_view_floating(view_id: int) bool {
+    view = find_view(view_id)
+    if view == null {
+        return false
+    }
+    return view_floating_of(view)
+}
+
+hibiki_set_floating(view_id: int, on: bool) {
+    view = find_view(view_id)
+    if view == null {
+        return
+    }
+    if on {
+        store_u8(ptr_add(view, view_off(14)), 1)
+        wlr_scene_node_raise_to_top(scene_node_of(view))
+    } else {
+        store_u8(ptr_add(view, view_off(14)), 0)
+        if view_scratch_of(view) == 2 {
+            store_u8(ptr_add(view, view_off(26)), 0)
+            if scratch_view == view_id {
+                scratch_view = 0
+            }
+        }
+    }
+}
+
+hibiki_view_fullscreen(view_id: int) bool {
+    view = find_view(view_id)
+    if view == null {
+        return false
+    }
+    return view_fullscreen_of(view)
+}
+
+hibiki_set_fullscreen(view_id: int, on: bool) {
+    view = find_view(view_id)
+    if view == null {
+        return
+    }
+    if view_type_of(view) != 0 {
+        xsurface = toplevel_of(view)
+        wlr_xwayland_surface_set_fullscreen(xsurface, on)
+        if on {
+            store_i32(ptr_add(view, view_off(16)), load_i32(ptr_add(view, view_off(5))))
+            store_i32(ptr_add(view, view_off(17)), load_i32(ptr_add(view, view_off(6))))
+            store_i32(ptr_add(view, view_off(18)), load_i32(ptr_add(view, view_off(7))))
+            store_i32(ptr_add(view, view_off(19)), load_i32(ptr_add(view, view_off(8))))
+            store_u8(ptr_add(view, view_off(15)), 1)
+            hibiki_set_geometry(view_id, output_x(), output_y(), output_width(), output_height())
+        } else {
+            store_u8(ptr_add(view, view_off(15)), 0)
+            hibiki_set_geometry(view_id,
+                load_i32(ptr_add(view, view_off(16))),
+                load_i32(ptr_add(view, view_off(17))),
+                load_i32(ptr_add(view, view_off(18))),
+                load_i32(ptr_add(view, view_off(19))))
+        }
+        return
+    }
+    if on {
+        store_i32(ptr_add(view, view_off(16)), load_i32(ptr_add(view, view_off(5))))
+        store_i32(ptr_add(view, view_off(17)), load_i32(ptr_add(view, view_off(6))))
+        store_i32(ptr_add(view, view_off(18)), load_i32(ptr_add(view, view_off(7))))
+        store_i32(ptr_add(view, view_off(19)), load_i32(ptr_add(view, view_off(8))))
+        store_u8(ptr_add(view, view_off(15)), 1)
+        wlr_scene_node_raise_to_top(scene_node_of(view))
+        hibiki_set_geometry(view_id, output_x(), output_y(), output_width(), output_height())
+    } else {
+        store_u8(ptr_add(view, view_off(15)), 0)
+        hibiki_set_geometry(view_id,
+            load_i32(ptr_add(view, view_off(16))),
+            load_i32(ptr_add(view, view_off(17))),
+            load_i32(ptr_add(view, view_off(18))),
+            load_i32(ptr_add(view, view_off(19))))
+    }
+}
+
+hibiki_view_move_before(view_id: int, ref_id: int) {
+    view = find_view(view_id)
+    ref = find_view(ref_id)
+    if view == null or ref == null or view == ref {
+        return
+    }
+    wl_list_remove(view)
+    wl_list_insert(load_ptr(ptr_add(ref, c_offsetof("struct wl_list", "prev"))), view)
+}
+
+hibiki_view_move_after(view_id: int, ref_id: int) {
+    view = find_view(view_id)
+    ref = find_view(ref_id)
+    if view == null or ref == null or view == ref {
+        return
+    }
+    wl_list_remove(view)
+    wl_list_insert(ref, view)
+}
+
+hibiki_focused_view() int {
+    return focused_view
+}
+
+hibiki_output_x() int {
+    return output_x()
+}
+
+hibiki_output_y() int {
+    return output_y()
+}
+
+hibiki_output_width() int {
+    return output_width()
+}
+
+hibiki_output_height() int {
+    return output_height()
+}
+
+hibiki_xwayland_display() str {
+    return xwayland_display
+}
+
+hibiki_set_geometry(view_id: int, x: int, y: int, w: int, h: int) {
+    view = find_view(view_id)
+    if view == null {
+        return
+    }
+    old_x = load_i32(ptr_add(view, view_off(5)))
+    old_y = load_i32(ptr_add(view, view_off(6)))
+    old_w = load_i32(ptr_add(view, view_off(7)))
+    old_h = load_i32(ptr_add(view, view_off(8)))
+    store_i32(ptr_add(view, view_off(5)), x)
+    store_i32(ptr_add(view, view_off(6)), y)
+    store_i32(ptr_add(view, view_off(7)), w)
+    store_i32(ptr_add(view, view_off(8)), h)
+    vx = load_i32(ptr_add(view, view_off(5)))
+    vy = load_i32(ptr_add(view, view_off(6)))
+    vw = load_i32(ptr_add(view, view_off(7)))
+    vh = load_i32(ptr_add(view, view_off(8)))
+    node = scene_node_of(view)
+    if node != null {
+        wlr_scene_node_set_position(node, vx, vy)
+    }
+    if view_type_of(view) == 0 {
+        if vw > 0 and vh > 0 and (vw != old_w or vh != old_h) {
+            wlr_xdg_toplevel_set_size(toplevel_of(view), vw, vh)
+        }
+    } else {
+        wlr_xwayland_surface_configure(toplevel_of(view), vx, vy, vw, vh)
+    }
+    if view_id == focused_view {
+        desktop_ext_update_focus_border()
+    }
+    fx_apply_view(view)
+}
+
+hibiki_focus_view(view_id: int) {
+    focus_view(view_id)
+}
+
+hibiki_close_view(view_id: int) {
+    view = find_view(view_id)
+    if view == null {
+        return
+    }
+    if view_type_of(view) == 0 {
+        wlr_xdg_toplevel_send_close(toplevel_of(view))
+    } else {
+        wlr_xwayland_surface_close(toplevel_of(view))
+    }
+}
+
+// ---- スクラッチパッド・リサイズ ----
+
+cstr_or_default(p: ptr, fallback: str) str {
+    if p == null {
+        return fallback
+    }
+    c_setenv("HIBIKI_LAYER_NS", p, 1)
+    value = env("HIBIKI_LAYER_NS")
+    if value == "" {
+        return fallback
+    }
+    return value
+}
+
+sanitize_tsv_field(s: str) str {
+    out = ""
+    i = 0
+    n = len(s)
+    while i < n {
+        c = char_at(s, i)
+        if c == "\t" or c == "\n" or c == "\r" {
+            out = out + " "
+        } else {
+            out = out + c
+        }
+        i = i + 1
+    }
+    return out
+}
+
+view_app_name(view: ptr) str {
+    top = toplevel_of(view)
+    if top == null {
+        return "不明"
+    }
+    if view_type_of(view) == 0 {
+        p = load_ptr(ptr_add(top, c_offsetof("struct wlr_xdg_toplevel", "app_id")))
+        return sanitize_tsv_field(cstr_or_default(p, "不明"))
+    }
+    p = load_ptr(ptr_add(top, c_offsetof("struct wlr_xwayland_surface", "class")))
+    return sanitize_tsv_field(cstr_or_default(p, "不明"))
+}
+
+view_title_name(view: ptr) str {
+    top = toplevel_of(view)
+    if top == null {
+        return "無題"
+    }
+    if view_type_of(view) == 0 {
+        p = load_ptr(ptr_add(top, c_offsetof("struct wlr_xdg_toplevel", "title")))
+        return sanitize_tsv_field(cstr_or_default(p, "無題"))
+    }
+    p = load_ptr(ptr_add(top, c_offsetof("struct wlr_xwayland_surface", "title")))
+    return sanitize_tsv_field(cstr_or_default(p, "無題"))
+}
+
+ctl_write_scratch_list(path: str) {
+    out = ""
+    view = list_next(views_head)
+    while view != views_head {
+        if view_mapped(view) and view_scratch_of(view) != 0 {
+            line = to_str(view_id_of(view)) + "\t" + view_app_name(view) + "\t" + view_title_name(view)
+            if out == "" {
+                out = line
+            } else {
+                out = out + "\n" + line
+            }
+        }
+        view = list_next(view)
+    }
+    if out != "" {
+        out = out + "\n"
+    }
+    write_file(path, out)
+}
+
+hibiki_scratch_view() int {
+    if scratch_view != 0 {
+        return scratch_view
+    }
+    view = list_next(views_head)
+    while view != views_head {
+        if view_mapped(view) and view_scratch_of(view) != 0 {
+            scratch_view = view_id_of(view)
+            return scratch_view
+        }
+        view = list_next(view)
+    }
+    return 0
+}
+
+hibiki_move_to_scratchpad(view_id: int) {
+    view = find_view(view_id)
+    if view == null {
+        return
+    }
+    if not view_mapped(view) {
+        return
+    }
+    store_u8(ptr_add(view, view_off(26)), 1)
+    scratch_view = view_id
+    apply_view_visibility(view)
+    hibiki_ipc_notify_window()
+}
+
+hibiki_show_scratchpad_id(view_id: int) bool {
+    view = find_view(view_id)
+    if view == null or not view_mapped(view) {
+        return false
+    }
+    if view_scratch_of(view) == 0 {
+        return false
+    }
+    multi_output_sync_ws_at_cursor()
+    scratch_view = view_id
+    store_u8(ptr_add(view, view_off(26)), 2)
+    ux = hibiki_usable_x()
+    uy = hibiki_usable_y()
+    uw = hibiki_usable_width()
+    uh = hibiki_usable_height()
+    sx = scratchpad_x(ux, uw)
+    sy = scratchpad_y(uy, uh)
+    sw = scratchpad_w(uw)
+    sh = scratchpad_h(uh)
+    old_w = load_i32(ptr_add(view, view_off(7)))
+    old_h = load_i32(ptr_add(view, view_off(8)))
+    hibiki_set_view_workspace(view_id, current_ws)
+    hibiki_set_floating(view_id, true)
+    hibiki_set_geometry(view_id, sx, sy, sw, sh)
+    apply_view_visibility(view)
+    if old_w == sw and old_h == sh and view_type_of(view) == 0 {
+        wlr_xdg_toplevel_set_size(toplevel_of(view), sw, sh)
+    }
+    hibiki_ipc_notify_window()
+    return true
+}
+
+hibiki_show_scratchpad() bool {
+    if hibiki_scratch_view() == 0 {
+        return false
+    }
+    view = find_view(scratch_view)
+    if view == null {
+        scratch_view = 0
+        return false
+    }
+    slot = view_scratch_of(view)
+    if slot == 2 {
+        store_u8(ptr_add(view, view_off(26)), 1)
+        apply_view_visibility(view)
+        return false
+    }
+    if slot != 1 {
+        return false
+    }
+    return hibiki_show_scratchpad_id(scratch_view)
+}
+
+hibiki_resize_view(view_id: int, dw: int, dh: int) {
+    view = find_view(view_id)
+    if view == null {
+        return
+    }
+    if not view_floating_of(view) {
+        return
+    }
+    x = load_i32(ptr_add(view, view_off(5)))
+    y = load_i32(ptr_add(view, view_off(6)))
+    w = resize_drag_extent(load_i32(ptr_add(view, view_off(7))), dw)
+    h = resize_drag_extent(load_i32(ptr_add(view, view_off(8))), dh)
+    hibiki_set_geometry(view_id, x, y, w, h)
+}

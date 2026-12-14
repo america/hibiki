@@ -1,0 +1,529 @@
+// hibiki: IPC ソケット（HIBIKI_SOCK / 外部バー互換用 SWAYSOCK・I3SOCK）
+// ワークスペース・ツリー・モード・コマンド実行・イベント購読に応答する。
+
+extern "listen" c_listen(fd: int, backlog: int) int
+extern "accept" c_accept(fd: int, addr: ptr, addrlen: ptr) int
+extern "send" c_send(fd: int, buf: ptr, count: int, flags: int) int
+extern "signal" c_signal(sig: int, handler: int) int
+extern wl_event_source_remove(source: ptr) int
+
+hibiki_ipc_fd: int = 0
+hibiki_ipc_sock_path: str = ""
+hibiki_ipc_src: ptr = null
+hibiki_ipc_clients: ptr = null
+
+// クライアントレコード: [wl_list] + [0: fd, 1: event_source, 2: sub_mask]
+// sub_mask: bit0=workspace, bit1=mode, bit2=window
+
+hibiki_ipc_off(n: int) int {
+    return record_off(n)
+}
+
+json_escape(s: str) str {
+    out = ""
+    i = 0
+    n = len(s)
+    while i < n {
+        c = char_at(s, i)
+        if c == "\"" {
+            out = out + "\\\""
+        } else if c == "\\" {
+            out = out + "\\\\"
+        } else if c == "\n" or c == "\r" or c == "\t" {
+            out = out + " "
+        } else {
+            out = out + c
+        }
+        i = i + 1
+    }
+    return out
+}
+
+json_bool(v: bool) str {
+    if v {
+        return "true"
+    }
+    return "false"
+}
+
+hibiki_ipc_read_u32(buf: ptr, off: int) int {
+    b0 = load_u8(ptr_add(buf, off))
+    b1 = load_u8(ptr_add(buf, off + 1))
+    b2 = load_u8(ptr_add(buf, off + 2))
+    b3 = load_u8(ptr_add(buf, off + 3))
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+hibiki_ipc_write_u32(buf: ptr, off: int, val: int) {
+    v = val & 4294967295
+    store_u8(ptr_add(buf, off), v & 255)
+    store_u8(ptr_add(buf, off + 1), (v >> 8) & 255)
+    store_u8(ptr_add(buf, off + 2), (v >> 16) & 255)
+    store_u8(ptr_add(buf, off + 3), (v >> 24) & 255)
+}
+
+hibiki_ipc_send_frame(fd: int, msg_type: int, payload: str) bool {
+    plen = len(payload)
+    total = 14 + plen
+    buf = c_calloc(1, total + 1)
+    if buf == null {
+        return false
+    }
+    // "i3-ipc"
+    store_u8(ptr_add(buf, 0), 105)
+    store_u8(ptr_add(buf, 1), 51)
+    store_u8(ptr_add(buf, 2), 45)
+    store_u8(ptr_add(buf, 3), 105)
+    store_u8(ptr_add(buf, 4), 112)
+    store_u8(ptr_add(buf, 5), 99)
+    hibiki_ipc_write_u32(buf, 6, plen)
+    hibiki_ipc_write_u32(buf, 10, msg_type)
+    if plen > 0 {
+        c_memcpy(ptr_add(buf, 14), payload, plen)
+    }
+    sent = 0
+    ok = true
+    // MSG_NOSIGNAL = 0x4000 = 16384
+    while sent < total {
+        n = c_send(fd, ptr_add(buf, sent), total - sent, 16384)
+        if n <= 0 {
+            ok = false
+            break
+        }
+        sent = sent + n
+    }
+    c_free(buf)
+    return ok
+}
+
+hibiki_ipc_ws_has_views(ws: int) bool {
+    if views_head == null {
+        return false
+    }
+    view = list_next(views_head)
+    while view != views_head {
+        if view_mapped(view) and view_ws_of(view) == ws and view_scratch_of(view) != 1 {
+            return true
+        }
+        view = list_next(view)
+    }
+    return false
+}
+
+hibiki_ipc_output_name_for_ws(ws: int) str {
+    if outputs_head != null {
+        rec = list_next(outputs_head)
+        while rec != outputs_head {
+            if load_i32(ptr_add(rec, output_off(7))) == ws {
+                name = multi_output_name(load_ptr(ptr_add(rec, output_off(0))))
+                if name != "" {
+                    return name
+                }
+            }
+            rec = list_next(rec)
+        }
+        out_ptr = multi_output_for_ws(ws)
+        if out_ptr != null {
+            name = multi_output_name(out_ptr)
+            if name != "" {
+                return name
+            }
+        }
+    }
+    return "HEADLESS-1"
+}
+
+hibiki_ipc_workspaces_json() str {
+    out = "["
+    first = true
+    ws = 1
+    while ws <= 10 {
+        visible = multi_output_ws_is_visible(ws)
+        focused = ws == current_ws
+        if visible or focused or hibiki_ipc_ws_has_views(ws) {
+            if not first {
+                out = out + ","
+            }
+            first = false
+            oname = json_escape(hibiki_ipc_output_name_for_ws(ws))
+            out = out + "{\"id\":" + to_str(1000 + ws) + ",\"num\":" + to_str(ws) + ",\"name\":\"" + to_str(ws) + "\""
+            out = out + ",\"visible\":" + json_bool(visible) + ",\"focused\":" + json_bool(focused) + ",\"urgent\":false,\"output\":\"" + oname + "\"}"
+        }
+        ws = ws + 1
+    }
+    return out + "]"
+}
+
+hibiki_ipc_view_json(view: ptr) str {
+    id = view_id_of(view)
+    app = json_escape(view_app_name(view))
+    title = json_escape(view_title_name(view))
+    is_float = view_floating_of(view)
+    vtype = "con"
+    if is_float {
+        vtype = "floating_con"
+    }
+    scratch = view_scratch_of(view)
+    sstate = "none"
+    if scratch == 1 {
+        sstate = "fresh"
+    } else if scratch == 2 {
+        sstate = "changed"
+    }
+    is_focused = id == focused_view and scratch != 1
+    vx = load_i32(ptr_add(view, view_off(5)))
+    vy = load_i32(ptr_add(view, view_off(6)))
+    vw = load_i32(ptr_add(view, view_off(7)))
+    vh = load_i32(ptr_add(view, view_off(8)))
+    res = "{\"id\":" + to_str(id) + ",\"type\":\"" + vtype + "\",\"pid\":1,\"app_id\":\"" + app + "\",\"name\":\"" + title + "\""
+    res = res + ",\"focused\":" + json_bool(is_focused) + ",\"urgent\":false,\"scratchpad_state\":\"" + sstate + "\""
+    res = res + ",\"rect\":{\"x\":" + to_str(vx) + ",\"y\":" + to_str(vy) + ",\"width\":" + to_str(vw) + ",\"height\":" + to_str(vh) + "},\"nodes\":[],\"floating_nodes\":[]}"
+    return res
+}
+
+hibiki_ipc_ws_node_json(ws: int, oname: str) str {
+    tnodes = "["
+    fnodes = "["
+    tfirst = true
+    ffirst = true
+    if views_head != null {
+        view = list_next(views_head)
+        while view != views_head {
+            if view_mapped(view) and view_ws_of(view) == ws and view_scratch_of(view) != 1 {
+                vj = hibiki_ipc_view_json(view)
+                if view_floating_of(view) {
+                    if not ffirst {
+                        fnodes = fnodes + ","
+                    }
+                    ffirst = false
+                    fnodes = fnodes + vj
+                } else {
+                    if not tfirst {
+                        tnodes = tnodes + ","
+                    }
+                    tfirst = false
+                    tnodes = tnodes + vj
+                }
+            }
+            view = list_next(view)
+        }
+    }
+    tnodes = tnodes + "]"
+    fnodes = fnodes + "]"
+    res = "{\"id\":" + to_str(1000 + ws) + ",\"type\":\"workspace\",\"num\":" + to_str(ws) + ",\"name\":\"" + to_str(ws) + "\""
+    res = res + ",\"output\":\"" + json_escape(oname) + "\",\"focused\":" + json_bool(ws == current_ws) + ",\"urgent\":false"
+    res = res + ",\"nodes\":" + tnodes + ",\"floating_nodes\":" + fnodes + "}"
+    return res
+}
+
+hibiki_ipc_tree_json() str {
+    sfnodes = "["
+    sfirst = true
+    if views_head != null {
+        view = list_next(views_head)
+        while view != views_head {
+            if view_mapped(view) and view_scratch_of(view) == 1 {
+                if not sfirst {
+                    sfnodes = sfnodes + ","
+                }
+                sfirst = false
+                sfnodes = sfnodes + hibiki_ipc_view_json(view)
+            }
+            view = list_next(view)
+        }
+    }
+    sfnodes = sfnodes + "]"
+    scratch_ws = "{\"id\":999,\"type\":\"workspace\",\"name\":\"__i3_scratch\",\"nodes\":[],\"floating_nodes\":" + sfnodes + "}"
+    i3_out = "{\"id\":998,\"type\":\"output\",\"name\":\"__i3\",\"nodes\":[" + scratch_ws + "],\"floating_nodes\":[]}"
+
+    ws_nodes = "["
+    wfirst = true
+    ws = 1
+    while ws <= 10 {
+        if multi_output_ws_is_visible(ws) or ws == current_ws or hibiki_ipc_ws_has_views(ws) {
+            if not wfirst {
+                ws_nodes = ws_nodes + ","
+            }
+            wfirst = false
+            ws_nodes = ws_nodes + hibiki_ipc_ws_node_json(ws, hibiki_ipc_output_name_for_ws(ws))
+        }
+        ws = ws + 1
+    }
+    ws_nodes = ws_nodes + "]"
+    main_out = "{\"id\":997,\"type\":\"output\",\"name\":\"" + json_escape(hibiki_ipc_output_name_for_ws(current_ws)) + "\",\"nodes\":" + ws_nodes + ",\"floating_nodes\":[]}"
+
+    return "{\"id\":1,\"type\":\"root\",\"name\":\"root\",\"nodes\":[" + i3_out + "," + main_out + "],\"floating_nodes\":[]}"
+}
+
+hibiki_ipc_mode_json() str {
+    if resize_mode != 0 {
+        return "{\"name\":\"resize\"}"
+    }
+    return "{\"name\":\"default\"}"
+}
+
+hibiki_ipc_run_command(cmd: str) str {
+    t = trim(cmd)
+    if starts_with(t, "workspace number ") {
+        nstr = trim(config_rest(t, 17))
+        if str_is_digits(nstr) and len(nstr) <= 9 {
+            perform_wm_action(10, to_int(nstr))
+            return "[{\"success\":true}]"
+        }
+    }
+    if starts_with(t, "workspace ") {
+        nstr = trim(config_rest(t, 10))
+        if str_is_digits(nstr) and len(nstr) <= 9 {
+            perform_wm_action(10, to_int(nstr))
+            return "[{\"success\":true}]"
+        }
+    }
+    if t == "exit" {
+        perform_wm_action(23, 0)
+        return "[{\"success\":true}]"
+    }
+    if t == "reload" {
+        perform_wm_action(30, 0)
+        return "[{\"success\":true}]"
+    }
+    if t == "kill" {
+        perform_wm_action(22, 0)
+        return "[{\"success\":true}]"
+    }
+    if t == "scratchpad show" {
+        perform_wm_action(28, 0)
+        return "[{\"success\":true}]"
+    }
+    return "[{\"success\":true}]"
+}
+
+hibiki_ipc_close_client(rec: ptr) {
+    if rec == null {
+        return
+    }
+    src = load_ptr(ptr_add(rec, hibiki_ipc_off(1)))
+    if src != null {
+        wl_event_source_remove(src)
+    }
+    cfd = load_i32(ptr_add(rec, hibiki_ipc_off(0)))
+    if cfd >= 0 {
+        c_close(cfd)
+    }
+    wl_list_remove(rec)
+    c_free(rec)
+}
+
+hibiki_ipc_client_handler(fd: int, mask: int, data: ptr) int {
+    rec = data
+    if rec == null {
+        return 0
+    }
+    hdr = c_calloc(1, 16)
+    if hdr == null {
+        hibiki_ipc_close_client(rec)
+        return 0
+    }
+    got = 0
+    while got < 14 {
+        n = c_read(fd, ptr_add(hdr, got), 14 - got)
+        if n <= 0 {
+            c_free(hdr)
+            hibiki_ipc_close_client(rec)
+            return 0
+        }
+        got = got + n
+    }
+    plen = hibiki_ipc_read_u32(hdr, 6)
+    mtype = hibiki_ipc_read_u32(hdr, 10)
+    c_free(hdr)
+
+    if plen < 0 or plen > 65536 {
+        hibiki_ipc_close_client(rec)
+        return 0
+    }
+    payload = ""
+    if plen > 0 {
+        pbuf = c_calloc(1, plen + 1)
+        if pbuf == null {
+            hibiki_ipc_close_client(rec)
+            return 0
+        }
+        pgot = 0
+        while pgot < plen {
+            n = c_read(fd, ptr_add(pbuf, pgot), plen - pgot)
+            if n <= 0 {
+                c_free(pbuf)
+                hibiki_ipc_close_client(rec)
+                return 0
+            }
+            pgot = pgot + n
+        }
+        store_u8(ptr_add(pbuf, plen), 0)
+        payload = cstr_or_default(pbuf, "")
+        c_free(pbuf)
+    }
+
+    reply = "{}"
+    if mtype == 0 {
+        reply = hibiki_ipc_run_command(payload)
+    } else if mtype == 1 {
+        reply = hibiki_ipc_workspaces_json()
+    } else if mtype == 2 {
+        sub = load_i32(ptr_add(rec, hibiki_ipc_off(2)))
+        if contains(payload, "workspace") {
+            sub = sub | 1
+        }
+        if contains(payload, "mode") {
+            sub = sub | 2
+        }
+        if contains(payload, "window") {
+            sub = sub | 4
+        }
+        store_i32(ptr_add(rec, hibiki_ipc_off(2)), sub)
+        reply = "{\"success\": true}"
+    } else if mtype == 3 {
+        reply = "[]"
+    } else if mtype == 4 {
+        reply = hibiki_ipc_tree_json()
+    } else if mtype == 7 {
+        reply = "{\"major\":1,\"minor\":10,\"patch\":0,\"human_readable\":\"hibiki\"}"
+    } else if mtype == 12 {
+        reply = hibiki_ipc_mode_json()
+    }
+    if not hibiki_ipc_send_frame(fd, mtype, reply) {
+        hibiki_ipc_close_client(rec)
+    }
+    return 0
+}
+
+hibiki_ipc_accept_handler(fd: int, mask: int, data: ptr) int {
+    cfd = c_accept(fd, null, null)
+    if cfd < 0 {
+        return 0
+    }
+    rec = c_calloc(1, hibiki_ipc_off(3))
+    if rec == null {
+        c_close(cfd)
+        return 0
+    }
+    store_i32(ptr_add(rec, hibiki_ipc_off(0)), cfd)
+    store_i32(ptr_add(rec, hibiki_ipc_off(2)), 0)
+    loop = wl_display_get_event_loop(server_display)
+    src = wl_event_loop_add_fd(loop, cfd, c_const("WL_EVENT_READABLE"), fn_ptr(hibiki_ipc_client_handler), rec)
+    store_ptr(ptr_add(rec, hibiki_ipc_off(1)), src)
+    wl_list_insert(load_ptr(ptr_add(hibiki_ipc_clients, c_offsetof("struct wl_list", "prev"))), rec)
+    return 0
+}
+
+hibiki_ipc_broadcast(sub_bit: int, ev_type: int, payload: str) {
+    if hibiki_ipc_clients == null {
+        return
+    }
+    rec = list_next(hibiki_ipc_clients)
+    while rec != hibiki_ipc_clients {
+        next = list_next(rec)
+        sub = load_i32(ptr_add(rec, hibiki_ipc_off(2)))
+        if (sub & sub_bit) != 0 {
+            cfd = load_i32(ptr_add(rec, hibiki_ipc_off(0)))
+            if not hibiki_ipc_send_frame(cfd, ev_type, payload) {
+                hibiki_ipc_close_client(rec)
+            }
+        }
+        rec = next
+    }
+}
+
+hibiki_ipc_notify_workspace() {
+    payload = "{\"change\":\"focus\",\"current\":" + hibiki_ipc_ws_node_json(current_ws, hibiki_ipc_output_name_for_ws(current_ws)) + "}"
+    hibiki_ipc_broadcast(1, 2147483648, payload)
+}
+
+hibiki_ipc_notify_mode() {
+    mname = "default"
+    if resize_mode != 0 {
+        mname = "resize"
+    }
+    hibiki_ipc_broadcast(2, 2147483650, "{\"change\":\"" + mname + "\",\"pango_markup\":false}")
+}
+
+hibiki_ipc_notify_window() {
+    container = "{\"id\":0,\"type\":\"con\",\"name\":\"\",\"app_id\":\"\",\"focused\":false,\"scratchpad_state\":\"none\"}"
+    if focused_view != 0 {
+        v = find_view(focused_view)
+        if v != null and view_mapped(v) {
+            container = hibiki_ipc_view_json(v)
+        }
+    }
+    hibiki_ipc_broadcast(4, 2147483651, "{\"change\":\"focus\",\"container\":" + container + "}")
+}
+
+hibiki_ipc_init() {
+    c_signal(13, 1)
+    hibiki_ipc_clients = c_calloc(1, c_sizeof("struct wl_list"))
+    if hibiki_ipc_clients != null {
+        wl_list_init(hibiki_ipc_clients)
+    }
+    runtime = env("XDG_RUNTIME_DIR")
+    if runtime == "" {
+        return
+    }
+    path = runtime + "/hibiki-ipc." + to_str(c_getpid()) + ".sock"
+    if len(path) + 1 > c_member_size("struct sockaddr_un", "sun_path") {
+        return
+    }
+    fd = c_socket(1, 1, 0)
+    if fd < 0 {
+        return
+    }
+    addr = c_calloc(1, c_sizeof("struct sockaddr_un"))
+    if addr == null {
+        c_close(fd)
+        return
+    }
+    store_u8(ptr_add(addr, c_offsetof("struct sockaddr_un", "sun_family")), 1)
+    store_u8(ptr_add(addr, c_offsetof("struct sockaddr_un", "sun_family") + 1), 0)
+    c_memcpy(ptr_add(addr, c_offsetof("struct sockaddr_un", "sun_path")), path, len(path) + 1)
+    bind_len = c_offsetof("struct sockaddr_un", "sun_path") + len(path) + 1
+    if c_bind(fd, addr, bind_len) == 0 and c_listen(fd, 16) == 0 {
+        loop = wl_display_get_event_loop(server_display)
+        hibiki_ipc_src = wl_event_loop_add_fd(loop, fd, c_const("WL_EVENT_READABLE"), fn_ptr(hibiki_ipc_accept_handler), null)
+        hibiki_ipc_fd = fd
+        hibiki_ipc_sock_path = path
+        c_setenv_str("HIBIKI_SOCK", path, 1)
+        c_setenv_str("SWAYSOCK", path, 1)
+        c_setenv_str("I3SOCK", path, 1)
+    } else {
+        c_close(fd)
+        hibiki_ipc_sock_path = ""
+    }
+    c_free(addr)
+}
+
+hibiki_ipc_path() str {
+    return hibiki_ipc_sock_path
+}
+
+hibiki_ipc_destroy() {
+    if hibiki_ipc_clients != null {
+        rec = list_next(hibiki_ipc_clients)
+        while rec != hibiki_ipc_clients {
+            next = list_next(rec)
+            hibiki_ipc_close_client(rec)
+            rec = next
+        }
+        c_free(hibiki_ipc_clients)
+        hibiki_ipc_clients = null
+    }
+    if hibiki_ipc_src != null {
+        wl_event_source_remove(hibiki_ipc_src)
+        hibiki_ipc_src = null
+    }
+    if hibiki_ipc_fd > 0 {
+        c_close(hibiki_ipc_fd)
+        hibiki_ipc_fd = 0
+    }
+    if hibiki_ipc_sock_path != "" {
+        c_unlink(hibiki_ipc_sock_path)
+        hibiki_ipc_sock_path = ""
+    }
+}

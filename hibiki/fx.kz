@@ -1,0 +1,327 @@
+// hibiki: scenefx-0.4 による視覚効果（角丸・背景ぼかし・ドロップシャドウ・ウィンドウ透過）
+
+cinclude "scenefx/render/fx_renderer/fx_renderer.h"
+cinclude "scenefx/types/fx/corner_location.h"
+
+extern fx_renderer_create(backend: ptr) ptr
+extern wlr_scene_set_blur_data(scene: ptr, num_passes: int, radius: int, noise: float, brightness: float, contrast: float, saturation: float)
+extern wlr_scene_buffer_set_opacity(buf: ptr, opacity: float)
+extern wlr_scene_buffer_set_corner_radius(buf: ptr, radii: int, corners: int)
+extern wlr_scene_buffer_set_backdrop_blur(buf: ptr, enabled: bool)
+extern wlr_scene_buffer_set_backdrop_blur_optimized(buf: ptr, enabled: bool)
+extern wlr_scene_shadow_create(parent: ptr, width: int, height: int, corner_radius: int, blur_sigma: float, color: ptr) ptr
+extern wlr_scene_shadow_set_size(shadow: ptr, width: int, height: int)
+extern wlr_scene_shadow_set_corner_radius(shadow: ptr, corner_radius: int)
+extern wlr_scene_node_for_each_buffer(node: ptr, iterator: ptr, user_data: ptr)
+extern wlr_scene_node_place_below(node: ptr, sibling: ptr)
+extern wlr_scene_subsurface_tree_set_clip(node: ptr, clip: ptr)
+
+fx_shadows_head: ptr = null
+fx_scratch: ptr = null
+
+// C の 32bit float 引数を Kaze の float (64bit xmm) 経由で渡すためのビット詰めヘルパ。
+fx_f32(bits: int) float {
+    if fx_scratch == null {
+        fx_scratch = c_calloc(1, c_sizeof("double"))
+    }
+    store_i64(fx_scratch, bits)
+    return load_f64(fx_scratch)
+}
+
+// scenefx-0.4 では WLR_SCENE_NODE_BUFFER = 3（wlroots 標準は 2。ヘッダガード競合回避のため実測値を使用）。
+fx_node_is_buffer(node: ptr) bool {
+    if node == null {
+        return false
+    }
+    return load_i32(ptr_add(node, c_offsetof("struct wlr_scene_node", "type"))) == 3
+}
+
+fx_create_renderer(backend: ptr) ptr {
+    r = fx_renderer_create(backend)
+    if r != null {
+        return r
+    }
+    return wlr_renderer_autocreate(backend)
+}
+
+fx_corner_radius() int {
+    s = trim(env("HIBIKI_CORNER_RADIUS"))
+    if s != "" and str_is_digits(s) and len(s) <= 3 {
+        v = to_int(s)
+        if v >= 0 and v <= 64 {
+            return v
+        }
+    }
+    return 0
+}
+
+fx_blur_enabled() bool {
+    return trim(env("HIBIKI_BLUR")) == "1"
+}
+
+fx_shadow_enabled() bool {
+    return trim(env("HIBIKI_SHADOW")) == "1"
+}
+
+fx_init_scene(scene: ptr) {
+    if fx_scratch == null {
+        fx_scratch = c_calloc(1, c_sizeof("double"))
+    }
+    if fx_shadows_head == null {
+        fx_shadows_head = c_calloc(1, c_sizeof("struct wl_list"))
+        if fx_shadows_head != null {
+            wl_list_init(fx_shadows_head)
+        }
+    }
+    if scene != null and fx_blur_enabled() {
+        // ぼかし既定値: passes=3, radius=7, noise=0.02, brightness=0.95, contrast=0.95, saturation=1.15
+        wlr_scene_set_blur_data(
+            scene,
+            3,
+            7,
+            fx_f32(1017370378),
+            fx_f32(1064514355),
+            fx_f32(1064514355),
+            fx_f32(1066611507)
+        )
+    }
+}
+
+fx_opacity_bits_from_str(s: str) int {
+    t = trim(s)
+    if t == "1" or t == "1.0" or t == "1.00" {
+        return 1065353216
+    }
+    if t == "0.95" {
+        return 1064514355
+    }
+    if t == "0.90" or t == "0.9" {
+        return 1063675494
+    }
+    if t == "0.85" {
+        return 1062836634
+    }
+    if t == "0.80" or t == "0.8" {
+        return 1061997773
+    }
+    if t == "0.75" {
+        return 1061158912
+    }
+    if t == "0.70" or t == "0.7" {
+        return 1060320051
+    }
+    return 1065353216
+}
+
+fx_view_opacity_bits(view: ptr) int {
+    rules = trim(env("HIBIKI_OPACITY_RULES"))
+    if rules == "" or view == null {
+        return 1065353216
+    }
+    app = view_app_name(view)
+    if app == "" or app == "不明" {
+        return 1065353216
+    }
+    for entry in split(rules, ";") {
+        t = trim(entry)
+        eq = str_find_char(t, "=", 0)
+        if eq > 0 and eq + 1 < len(t) {
+            pat = trim(substr(t, 0, eq))
+            val = trim(config_rest(t, eq + 1))
+            if pat == app {
+                return fx_opacity_bits_from_str(val)
+            }
+        }
+    }
+    return 1065353216
+}
+
+fx_buffer_iter(buf: ptr, sx: int, sy: int, data: ptr) {
+    view = data
+    if buf == null or view == null {
+        return
+    }
+    if view_fullscreen_of(view) {
+        wlr_scene_buffer_set_corner_radius(buf, 0, c_const("CORNER_LOCATION_NONE"))
+        wlr_scene_buffer_set_backdrop_blur(buf, false)
+        wlr_scene_buffer_set_opacity(buf, fx_f32(1065353216))
+        return
+    }
+    r = fx_corner_radius()
+    if r > 0 {
+        wlr_scene_buffer_set_corner_radius(buf, r, c_const("CORNER_LOCATION_ALL"))
+    } else {
+        wlr_scene_buffer_set_corner_radius(buf, 0, c_const("CORNER_LOCATION_NONE"))
+    }
+    if fx_blur_enabled() {
+        wlr_scene_buffer_set_backdrop_blur(buf, true)
+        wlr_scene_buffer_set_backdrop_blur_optimized(buf, false)
+    }
+    op_bits = fx_view_opacity_bits(view)
+    wlr_scene_buffer_set_opacity(buf, fx_f32(op_bits))
+}
+
+fx_clip_view_csd(view: ptr, node: ptr) {
+    if view == null or node == null or view_type_of(view) != 0 {
+        return
+    }
+    toplevel = toplevel_of(view)
+    if toplevel == null {
+        return
+    }
+    base = load_ptr(ptr_add(toplevel, c_offsetof("struct wlr_xdg_toplevel", "base")))
+    if base == null {
+        return
+    }
+    gx = load_i32(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "geometry.x")))
+    gy = load_i32(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "geometry.y")))
+    vx = load_i32(ptr_add(view, view_off(5)))
+    vy = load_i32(ptr_add(view, view_off(6)))
+    vw = load_i32(ptr_add(view, view_off(7)))
+    vh = load_i32(ptr_add(view, view_off(8)))
+    if (gx < 0 or gy < 0) and vw > 0 and vh > 0 {
+        // wlr_scene_xdg_surface が (-gx, -gy) シフトする分を打ち消し、
+        // root surface の (0, 0, vw, vh) 外にある CSD タイトルバー (- □ ×) を切り落とす。
+        wlr_scene_node_set_position(node, vx + gx, vy + gy)
+        clip = c_calloc(1, c_sizeof("struct wlr_box"))
+        if clip != null {
+            store_i32(ptr_add(clip, c_offsetof("struct wlr_box", "x")), 0)
+            store_i32(ptr_add(clip, c_offsetof("struct wlr_box", "y")), 0)
+            store_i32(ptr_add(clip, c_offsetof("struct wlr_box", "width")), vw)
+            store_i32(ptr_add(clip, c_offsetof("struct wlr_box", "height")), vh)
+            wlr_scene_subsurface_tree_set_clip(node, clip)
+            c_free(clip)
+        }
+    } else {
+        wlr_scene_subsurface_tree_set_clip(node, null)
+    }
+}
+
+fx_apply_view(view: ptr) {
+    if view == null or not view_mapped(view) {
+        return
+    }
+    node = scene_node_of(view)
+    if node == null {
+        return
+    }
+    fx_clip_view_csd(view, node)
+    if fx_corner_radius() > 0 or fx_blur_enabled() or trim(env("HIBIKI_OPACITY_RULES")) != "" {
+        wlr_scene_node_for_each_buffer(node, fn_ptr(fx_buffer_iter), view)
+    }
+    fx_update_view_shadow(view)
+}
+
+// シャドウレコード: [wl_list] + [0: view ptr, 1: shadow ptr]
+
+fx_find_shadow_rec(view: ptr) ptr {
+    if fx_shadows_head == null or view == null {
+        return null
+    }
+    rec = list_next(fx_shadows_head)
+    while rec != fx_shadows_head {
+        if load_ptr(ptr_add(rec, record_off(0))) == view {
+            return rec
+        }
+        rec = list_next(rec)
+    }
+    return null
+}
+
+fx_update_view_shadow(view: ptr) {
+    if not fx_shadow_enabled() or view == null or views_tree == null or fx_shadows_head == null {
+        return
+    }
+    rec = fx_find_shadow_rec(view)
+    visible = view_mapped(view) and not view_fullscreen_of(view) and view_scratch_of(view) != 1 and multi_output_ws_is_visible(view_ws_of(view))
+    vx = load_i32(ptr_add(view, view_off(5)))
+    vy = load_i32(ptr_add(view, view_off(6)))
+    vw = load_i32(ptr_add(view, view_off(7)))
+    vh = load_i32(ptr_add(view, view_off(8)))
+    if not visible or vw <= 0 or vh <= 0 {
+        if rec != null {
+            sh = load_ptr(ptr_add(rec, record_off(1)))
+            if sh != null {
+                wlr_scene_node_set_enabled(sh, false)
+            }
+        }
+        return
+    }
+    r = fx_corner_radius()
+    pad = 18
+    sh = null
+    if rec == null {
+        col = c_calloc(4, c_sizeof("float"))
+        if col == null {
+            return
+        }
+        // #00000066 (r=0, g=0, b=0, a=0.40)
+        store_i32(ptr_add(col, 0), 0)
+        store_i32(ptr_add(col, 4), 0)
+        store_i32(ptr_add(col, 8), 0)
+        store_i32(ptr_add(col, 12), 1053609165)
+        sh = wlr_scene_shadow_create(views_tree, vw + pad * 2, vh + pad * 2, r, fx_f32(1099956224), col)
+        c_free(col)
+        if sh == null {
+            return
+        }
+        rec = c_calloc(1, record_off(2))
+        if rec == null {
+            wlr_scene_node_destroy(sh)
+            return
+        }
+        store_ptr(ptr_add(rec, record_off(0)), view)
+        store_ptr(ptr_add(rec, record_off(1)), sh)
+        wl_list_insert(load_ptr(ptr_add(fx_shadows_head, c_offsetof("struct wl_list", "prev"))), rec)
+    } else {
+        sh = load_ptr(ptr_add(rec, record_off(1)))
+    }
+    if sh == null {
+        return
+    }
+    // struct wlr_scene_shadow の先頭メンバ (offset 0) が struct wlr_scene_node。
+    snode = sh
+    wlr_scene_shadow_set_size(sh, vw + pad * 2, vh + pad * 2)
+    wlr_scene_shadow_set_corner_radius(sh, r)
+    wlr_scene_node_set_position(snode, vx - pad, vy - pad)
+    vnode = scene_node_of(view)
+    if vnode != null {
+        wlr_scene_node_place_below(snode, vnode)
+    }
+    wlr_scene_node_set_enabled(snode, true)
+}
+
+fx_remove_view_shadow(view: ptr) {
+    rec = fx_find_shadow_rec(view)
+    if rec == null {
+        return
+    }
+    sh = load_ptr(ptr_add(rec, record_off(1)))
+    if sh != null {
+        wlr_scene_node_destroy(sh)
+    }
+    wl_list_remove(rec)
+    c_free(rec)
+}
+
+fx_destroy_all() {
+    if fx_shadows_head != null {
+        rec = list_next(fx_shadows_head)
+        while rec != fx_shadows_head {
+            next = list_next(rec)
+            sh = load_ptr(ptr_add(rec, record_off(1)))
+            if sh != null {
+                wlr_scene_node_destroy(sh)
+            }
+            wl_list_remove(rec)
+            c_free(rec)
+            rec = next
+        }
+        c_free(fx_shadows_head)
+        fx_shadows_head = null
+    }
+    if fx_scratch != null {
+        c_free(fx_scratch)
+        fx_scratch = null
+    }
+}

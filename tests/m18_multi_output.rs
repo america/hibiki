@@ -1,0 +1,1521 @@
+// M18: 実機 3 モニタ異解像度・モニタ単体 layer-shell・ポインタ相対座標・
+//      virtual-keyboard-v1・モニタ別ワークスペースの自動回帰テスト。
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+static HIBIKI_BIN: OnceLock<PathBuf> = OnceLock::new();
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kaze_m18_test_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self { path: dir }
+    }
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn kaze_bin() -> PathBuf {
+    if let Ok(p) = std::env::var("KAZE_BIN") {
+        return PathBuf::from(p);
+    }
+    let kaze_dir = std::env::var("KAZE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| repo_root().join("../Kaze"));
+    kaze_dir.join("target/debug/kaze")
+}
+
+fn ensure_hibiki_built() -> &'static Path {
+    HIBIKI_BIN
+        .get_or_init(|| {
+            let root = repo_root();
+            let bin = root.join("hibiki/hibiki");
+            let _ = fs::remove_file(&bin);
+            let out = Command::new("bash")
+                .arg(root.join("hibiki/build.sh"))
+                .current_dir(&root)
+                .env("KAZE_BIN", kaze_bin())
+                .output()
+                .expect("run hibiki/build.sh");
+            assert!(
+                out.status.success(),
+                "hibiki/build.sh failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(bin.exists(), "hibiki binary missing");
+            bin
+        })
+        .as_path()
+}
+
+fn spawn_line_reader<R: std::io::Read + Send + 'static>(reader: R) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let buf = BufReader::new(reader);
+        for line in buf.lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
+fn wait_for_line<F>(rx: &mpsc::Receiver<String>, timeout: Duration, mut pred: F) -> String
+where
+    F: FnMut(&str) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            panic!("timed out waiting for line; seen:\n{}", seen.join("\n"));
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(line) => {
+                if pred(&line) {
+                    return line;
+                }
+                seen.push(line);
+            }
+            Err(_) => panic!("stream ended/timeout; seen:\n{}", seen.join("\n")),
+        }
+    }
+}
+
+fn collect_until<F>(rx: &mpsc::Receiver<String>, timeout: Duration, mut stop: F) -> Vec<String>
+where
+    F: FnMut(&str) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let mut lines = Vec::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            panic!("timed out collecting; seen:\n{}", lines.join("\n"));
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(line) => {
+                let done = stop(&line);
+                lines.push(line);
+                if done {
+                    return lines;
+                }
+            }
+            Err(_) => panic!("stream ended while collecting; seen:\n{}", lines.join("\n")),
+        }
+    }
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {
+    let start = Instant::now();
+    loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            return st;
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("process did not exit in {:?}", timeout);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn build_ctl_client(dir: &Path) -> PathBuf {
+    let src = dir.join("ctl.c");
+    fs::write(
+        &src,
+        r#"
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd < 0) return 1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t plen = strlen(argv[1]);
+    memcpy(addr.sun_path, argv[1], plen + 1);
+    socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + plen + 1);
+    if (connect(fd, (struct sockaddr *)&addr, len) < 0) { close(fd); return 1; }
+    if (send(fd, argv[2], strlen(argv[2]), 0) < 0) { close(fd); return 1; }
+    close(fd);
+    return 0;
+}
+"#,
+    )
+    .expect("write ctl.c");
+    let bin = dir.join("ctl_client");
+    let cc = Command::new("gcc").arg(&src).arg("-o").arg(&bin).output().expect("gcc ctl");
+    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+    bin
+}
+
+fn send_ctl_and_wait(ctl: &Path, sock: &str, rx: &mpsc::Receiver<String>, msg: &str, echo: &str) {
+    let st = Command::new(ctl).arg(sock).arg(msg).status().expect("send ctl");
+    assert!(st.success(), "ctl send failed: {}", msg);
+    wait_for_line(rx, Duration::from_secs(5), |l| l == echo);
+}
+
+fn query_info(ctl: &Path, sock: &str, rx: &mpsc::Receiver<String>) -> Vec<String> {
+    let st = Command::new(ctl).arg(sock).arg("info").status().expect("send info");
+    assert!(st.success());
+    collect_until(rx, Duration::from_secs(5), |l| l == "hibiki: ctl info")
+}
+
+fn parse_map_id(line: &str) -> i64 {
+    line.trim_start_matches("hibiki: map ")
+        .trim()
+        .parse::<i64>()
+        .expect("parse map id")
+}
+
+fn find_view_line<'a>(info: &'a [String], id: i64) -> &'a str {
+    let prefix = format!("hibiki: view {} ", id);
+    info.iter()
+        .find(|l| l.starts_with(&prefix))
+        .map(|s| s.as_str())
+        .unwrap_or_else(|| panic!("view {} not found:\n{}", id, info.join("\n")))
+}
+
+fn build_wl_pointer_client(dir: &Path) -> PathBuf {
+    let xml = "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml";
+    let deco_xml = "/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml";
+    let hdr = dir.join("xdg-shell-client-protocol.h");
+    let code = dir.join("xdg-shell-protocol.c");
+    let deco_hdr = dir.join("xdg-decoration-client-protocol.h");
+    let deco_code = dir.join("xdg-decoration-protocol.c");
+    assert!(Command::new("wayland-scanner").args(["client-header", xml]).arg(&hdr).status().unwrap().success());
+    assert!(Command::new("wayland-scanner").args(["private-code", xml]).arg(&code).status().unwrap().success());
+    assert!(Command::new("wayland-scanner").args(["client-header", deco_xml]).arg(&deco_hdr).status().unwrap().success());
+    assert!(Command::new("wayland-scanner").args(["private-code", deco_xml]).arg(&deco_code).status().unwrap().success());
+
+    let src = dir.join("wl_ptr_client.c");
+    fs::write(
+        &src,
+        r#"
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include "xdg-shell-client-protocol.h"
+#include "xdg-decoration-client-protocol.h"
+
+static struct wl_compositor *compositor = NULL;
+static struct wl_shm *shm = NULL;
+static struct xdg_wm_base *wm_base = NULL;
+static struct zxdg_decoration_manager_v1 *deco_mgr = NULL;
+static struct wl_data_device_manager *data_dev_mgr = NULL;
+static struct wl_data_device *data_dev = NULL;
+static struct wl_seat *seat = NULL;
+static struct wl_pointer *pointer = NULL;
+static struct wl_surface *surface = NULL;
+static struct wl_buffer *buffer = NULL;
+static int configured = 0;
+static int last_w = 0, last_h = 0;
+static volatile sig_atomic_t running = 1;
+
+static void on_term(int s) { (void)s; running = 0; }
+static void ping(void *d, struct xdg_wm_base *b, uint32_t s) { (void)d; xdg_wm_base_pong(b, s); }
+static const struct xdg_wm_base_listener wm_l = { .ping = ping };
+
+static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s, wl_fixed_t sx, wl_fixed_t sy) {
+    (void)d; (void)p; (void)ser; (void)s;
+    printf("pointer-enter %d %d\n", wl_fixed_to_int(sx), wl_fixed_to_int(sy));
+    fflush(stdout);
+}
+static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s) {
+    (void)d; (void)p; (void)ser; (void)s;
+    if (getenv("TEST_PTR_EVENTS")) {
+        printf("pointer-leave\n");
+        fflush(stdout);
+    }
+}
+static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t sx, wl_fixed_t sy) {
+    (void)d; (void)p; (void)t;
+    printf("pointer-motion %d %d\n", wl_fixed_to_int(sx), wl_fixed_to_int(sy));
+    fflush(stdout);
+}
+static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t b, uint32_t st) {
+    (void)d; (void)p; (void)ser; (void)t;
+    if (getenv("TEST_PTR_EVENTS")) {
+        printf("pointer-button %u %u\n", b, st);
+        fflush(stdout);
+    }
+}
+static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d; (void)p; (void)t; (void)a; (void)v; }
+static void ptr_frame(void *d, struct wl_pointer *p) {
+    (void)d; (void)p;
+    if (getenv("TEST_PTR_EVENTS")) {
+        printf("pointer-frame\n");
+        fflush(stdout);
+    }
+}
+static void ptr_axis_src(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
+static void ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
+static void ptr_axis_disc(void *d, struct wl_pointer *p, uint32_t a, int32_t dsc) { (void)d; (void)p; (void)a; (void)dsc; }
+static const struct wl_pointer_listener ptr_l = {
+    .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button,
+    .axis = ptr_axis, .frame = ptr_frame, .axis_source = ptr_axis_src,
+    .axis_stop = ptr_axis_stop, .axis_discrete = ptr_axis_disc,
+};
+
+static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
+    (void)d;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !pointer) {
+        pointer = wl_seat_get_pointer(s);
+        wl_pointer_add_listener(pointer, &ptr_l, NULL);
+    }
+}
+static void seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
+static const struct wl_seat_listener seat_l = { .capabilities = seat_caps, .name = seat_name };
+
+static void deco_cfg(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) {
+    (void)d; (void)deco;
+    printf("deco-mode %u\n", mode);
+    fflush(stdout);
+}
+static const struct zxdg_toplevel_decoration_v1_listener deco_l = { .configure = deco_cfg };
+
+static void offer_cb(void *d, struct wl_data_offer *o, const char *mime) {
+    (void)d; (void)o;
+    if (strcmp(mime, "image/png") == 0) {
+        printf("data-offer image/png\n");
+        fflush(stdout);
+    }
+}
+static const struct wl_data_offer_listener offer_l = { .offer = offer_cb };
+static void dd_offer(void *d, struct wl_data_device *dd, struct wl_data_offer *o) {
+    (void)d; (void)dd;
+    wl_data_offer_add_listener(o, &offer_l, NULL);
+}
+static void dd_enter(void *d, struct wl_data_device *dd, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o) { (void)d;(void)dd;(void)s;(void)sf;(void)x;(void)y;(void)o; }
+static void dd_leave(void *d, struct wl_data_device *dd) { (void)d;(void)dd; }
+static void dd_motion(void *d, struct wl_data_device *dd, uint32_t t, wl_fixed_t x, wl_fixed_t y) { (void)d;(void)dd;(void)t;(void)x;(void)y; }
+static void dd_drop(void *d, struct wl_data_device *dd) { (void)d;(void)dd; }
+static void dd_selection(void *d, struct wl_data_device *dd, struct wl_data_offer *o) {
+    (void)d; (void)dd;
+    if (o) {
+        printf("data-selection\n");
+        fflush(stdout);
+    }
+}
+static const struct wl_data_device_listener dd_l = {
+    .data_offer = dd_offer, .enter = dd_enter, .leave = dd_leave,
+    .motion = dd_motion, .drop = dd_drop, .selection = dd_selection,
+};
+
+static void reg_global(void *d, struct wl_registry *r, uint32_t n, const char *iface, uint32_t v) {
+    (void)d; (void)v;
+    if (strcmp(iface, wl_compositor_interface.name) == 0) compositor = wl_registry_bind(r, n, &wl_compositor_interface, 4);
+    else if (strcmp(iface, wl_shm_interface.name) == 0) shm = wl_registry_bind(r, n, &wl_shm_interface, 1);
+    else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
+        wm_base = wl_registry_bind(r, n, &xdg_wm_base_interface, 1);
+        xdg_wm_base_add_listener(wm_base, &wm_l, NULL);
+    } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0) {
+        deco_mgr = wl_registry_bind(r, n, &zxdg_decoration_manager_v1_interface, 1);
+    } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
+        data_dev_mgr = wl_registry_bind(r, n, &wl_data_device_manager_interface, 1);
+    } else if (strcmp(iface, wl_seat_interface.name) == 0) {
+        seat = wl_registry_bind(r, n, &wl_seat_interface, 5);
+        wl_seat_add_listener(seat, &seat_l, NULL);
+    } else if (strcmp(iface, "zwp_virtual_keyboard_manager_v1") == 0) {
+        printf("global %s\n", iface);
+        fflush(stdout);
+    }
+}
+static void reg_rem(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
+static const struct wl_registry_listener reg_l = { .global = reg_global, .global_remove = reg_rem };
+
+static void tl_cfg(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) { (void)d; (void)t; (void)st; last_w = w; last_h = h; }
+static void tl_close(void *d, struct xdg_toplevel *t) { (void)d; (void)t; running = 0; }
+static const struct xdg_toplevel_listener tl_l = { .configure = tl_cfg, .close = tl_close };
+
+static void xs_cfg(void *d, struct xdg_surface *xs, uint32_t ser) {
+    (void)d;
+    xdg_surface_ack_configure(xs, ser);
+    if (!configured) { wl_surface_attach(surface, buffer, 0, 0); configured = 1; }
+    wl_surface_commit(surface);
+    printf("configured %d %d\n", last_w, last_h);
+    fflush(stdout);
+}
+static const struct xdg_surface_listener xs_l = { .configure = xs_cfg };
+
+int main(void) {
+    signal(SIGTERM, on_term);
+    struct wl_display *dpy = wl_display_connect(NULL);
+    if (!dpy) return 1;
+    struct wl_registry *reg = wl_display_get_registry(dpy);
+    wl_registry_add_listener(reg, &reg_l, NULL);
+    wl_display_roundtrip(dpy);
+    wl_display_roundtrip(dpy);
+    if (!compositor || !shm || !wm_base) return 2;
+    if (data_dev_mgr && seat) {
+        data_dev = wl_data_device_manager_get_data_device(data_dev_mgr, seat);
+        wl_data_device_add_listener(data_dev, &dd_l, NULL);
+    }
+
+    int w = 1920, h = 1080, stride = w * 4, size = stride * h;
+    int fd = memfd_create("m18-buf", 0);
+    if (ftruncate(fd, size) != 0) return 3;
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
+    buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+
+    surface = wl_compositor_create_surface(compositor);
+    struct xdg_surface *xs = xdg_wm_base_get_xdg_surface(wm_base, surface);
+    xdg_surface_add_listener(xs, &xs_l, NULL);
+    struct xdg_toplevel *tl = xdg_surface_get_toplevel(xs);
+    const char *env_app = getenv("TEST_APP_ID");
+    if (env_app && env_app[0]) xdg_toplevel_set_app_id(tl, env_app);
+    const char *env_title = getenv("TEST_TITLE");
+    if (env_title && env_title[0]) xdg_toplevel_set_title(tl, env_title);
+    if (deco_mgr) {
+        // WezTerm と同じく初期 commit 前 (surface->initialized == false) に decoration を要求する
+        struct zxdg_toplevel_decoration_v1 *deco =
+            zxdg_decoration_manager_v1_get_toplevel_decoration(deco_mgr, tl);
+        zxdg_toplevel_decoration_v1_add_listener(deco, &deco_l, NULL);
+        zxdg_toplevel_decoration_v1_set_mode(deco, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
+    xdg_toplevel_add_listener(tl, &tl_l, NULL);
+    wl_surface_commit(surface);
+
+    struct xdg_popup *popup = NULL;
+    struct xdg_surface *pxs = NULL;
+    struct wl_surface *psurf = NULL;
+    if (getenv("TEST_POPUP")) {
+        wl_display_roundtrip(dpy);
+        struct xdg_positioner *pos = xdg_wm_base_create_positioner(wm_base);
+        xdg_positioner_set_size(pos, 120, 80);
+        xdg_positioner_set_anchor_rect(pos, 10, 10, 10, 10);
+        psurf = wl_compositor_create_surface(compositor);
+        pxs = xdg_wm_base_get_xdg_surface(wm_base, psurf);
+        popup = xdg_surface_get_popup(pxs, xs, pos);
+        xdg_positioner_destroy(pos);
+        wl_surface_commit(psurf);
+        wl_display_roundtrip(dpy);
+        xdg_popup_destroy(popup);
+        xdg_surface_destroy(pxs);
+        wl_surface_destroy(psurf);
+        printf("popup-ok\n");
+        fflush(stdout);
+    }
+    if (getenv("TEST_REQ_FS")) {
+        wl_display_roundtrip(dpy);
+        xdg_toplevel_set_fullscreen(tl, NULL);
+        wl_display_roundtrip(dpy);
+        printf("req-fs-sent\n");
+        fflush(stdout);
+    }
+
+    while (running && wl_display_dispatch(dpy) != -1) {}
+    wl_display_disconnect(dpy);
+    return 0;
+}
+"#,
+    )
+    .expect("write wl_ptr_client.c");
+    let bin = dir.join("wl_ptr_client");
+    let cc = Command::new("gcc")
+        .arg(&src)
+        .arg(&code)
+        .arg(&deco_code)
+        .arg(format!("-I{}", dir.display()))
+        .arg("-lwayland-client")
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("gcc wl_ptr_client");
+    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+    bin
+}
+
+fn build_layer_bar_client(dir: &Path) -> PathBuf {
+    let xml = repo_root().join("hibiki/wlr-layer-shell-unstable-v1.xml");
+    let xdg_xml = "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml";
+    let hdr = dir.join("wlr-layer-shell-client.h");
+    let code = dir.join("wlr-layer-shell-client.c");
+    let xdg_hdr = dir.join("xdg-shell-client-protocol.h");
+    let xdg_code = dir.join("xdg-shell-protocol.c");
+    assert!(Command::new("wayland-scanner").args(["client-header", xdg_xml]).arg(&xdg_hdr).status().unwrap().success());
+    assert!(Command::new("wayland-scanner").args(["private-code", xdg_xml]).arg(&xdg_code).status().unwrap().success());
+    assert!(Command::new("wayland-scanner").args(["client-header"]).arg(&xml).arg(&hdr).status().unwrap().success());
+    assert!(Command::new("wayland-scanner").args(["private-code"]).arg(&xml).arg(&code).status().unwrap().success());
+
+    let src = dir.join("layer_bar.c");
+    fs::write(
+        &src,
+        r#"
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include "xdg-shell-client-protocol.h"
+#include "wlr-layer-shell-client.h"
+
+static struct wl_compositor *compositor = NULL;
+static struct wl_shm *shm = NULL;
+static struct zwlr_layer_shell_v1 *layer_shell = NULL;
+static struct wl_output *outputs[8];
+static int out_count = 0;
+static volatile sig_atomic_t running = 1;
+static void on_term(int s) { (void)s; running = 0; }
+
+struct bar_ctx {
+    int idx;
+    struct wl_surface *surface;
+    struct wl_buffer *buffer;
+    int configured;
+};
+
+static void ls_cfg(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t ser, uint32_t w, uint32_t h) {
+    struct bar_ctx *ctx = d;
+    zwlr_layer_surface_v1_ack_configure(ls, ser);
+    if (!ctx->configured) {
+        wl_surface_attach(ctx->surface, ctx->buffer, 0, 0);
+        ctx->configured = 1;
+    }
+    wl_surface_commit(ctx->surface);
+    printf("bar %d configured %u %u\n", ctx->idx, w, h);
+    fflush(stdout);
+}
+static void ls_closed(void *d, struct zwlr_layer_surface_v1 *ls) { (void)d; (void)ls; running = 0; }
+static const struct zwlr_layer_surface_v1_listener ls_l = { .configure = ls_cfg, .closed = ls_closed };
+
+static void reg_global(void *d, struct wl_registry *r, uint32_t n, const char *iface, uint32_t v) {
+    (void)d; (void)v;
+    if (strcmp(iface, wl_compositor_interface.name) == 0) compositor = wl_registry_bind(r, n, &wl_compositor_interface, 4);
+    else if (strcmp(iface, wl_shm_interface.name) == 0) shm = wl_registry_bind(r, n, &wl_shm_interface, 1);
+    else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) layer_shell = wl_registry_bind(r, n, &zwlr_layer_shell_v1_interface, 4);
+    else if (strcmp(iface, wl_output_interface.name) == 0 && out_count < 8) {
+        outputs[out_count++] = wl_registry_bind(r, n, &wl_output_interface, 1);
+    }
+}
+static void reg_rem(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
+static const struct wl_registry_listener reg_l = { .global = reg_global, .global_remove = reg_rem };
+
+int main(void) {
+    signal(SIGTERM, on_term);
+    struct wl_display *dpy = wl_display_connect(NULL);
+    if (!dpy) return 1;
+    struct wl_registry *reg = wl_display_get_registry(dpy);
+    wl_registry_add_listener(reg, &reg_l, NULL);
+    wl_display_roundtrip(dpy);
+    if (!compositor || !shm || !layer_shell || out_count == 0) return 2;
+
+    for (int i = 0; i < out_count; i++) {
+        struct bar_ctx *ctx = calloc(1, sizeof(*ctx));
+        ctx->idx = i;
+        int w = 1920, h = 42, stride = w * 4, size = stride * h;
+        int fd = memfd_create("bar-buf", 0);
+        if (ftruncate(fd, size) != 0) return 3;
+        struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
+        ctx->buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
+        wl_shm_pool_destroy(pool);
+        close(fd);
+
+        ctx->surface = wl_compositor_create_surface(compositor);
+        struct zwlr_layer_surface_v1 *ls = zwlr_layer_shell_v1_get_layer_surface(
+            layer_shell, ctx->surface, outputs[i], ZWLR_LAYER_SHELL_V1_LAYER_TOP, "waybar-test");
+        zwlr_layer_surface_v1_set_size(ls, 0, 42);
+        zwlr_layer_surface_v1_set_anchor(ls,
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_exclusive_zone(ls, 42);
+        zwlr_layer_surface_v1_add_listener(ls, &ls_l, ctx);
+        wl_surface_commit(ctx->surface);
+    }
+
+    while (running && wl_display_dispatch(dpy) != -1) {}
+    wl_display_disconnect(dpy);
+    return 0;
+}
+"#,
+    )
+    .expect("write layer_bar.c");
+    let bin = dir.join("layer_bar");
+    let cc = Command::new("gcc")
+        .arg(&src)
+        .arg(&code)
+        .arg(&xdg_code)
+        .arg(format!("-I{}", dir.display()))
+        .arg("-lwayland-client")
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("gcc layer_bar");
+    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+    bin
+}
+
+fn spawn_3mon_hibiki(rt: &Path, extra_cfg: &str, extra_envs: &[(&str, &str)]) -> (Child, mpsc::Receiver<String>, String, String) {
+    let cfg_path = rt.join("hibiki.conf");
+    let cfg = format!(
+        "output HEADLESS-1 pos 0 0 resolution 1920x1080\n\
+         output HEADLESS-2 pos 1920 0 resolution 1920x1080\n\
+         output HEADLESS-3 pos 3840 0 resolution 1920x1080\n\
+         workspace 1 output HEADLESS-1\n\
+         workspace 2 output HEADLESS-2\n\
+         workspace 3 output HEADLESS-3\n\
+         {}\n",
+        extra_cfg
+    );
+    fs::write(&cfg_path, cfg).expect("write config");
+
+    let mut cmd = Command::new(ensure_hibiki_built());
+    cmd.arg("-c")
+        .arg(&cfg_path)
+        .env("XDG_RUNTIME_DIR", rt)
+        .env("HOME", rt)
+        .env("WLR_BACKENDS", "headless")
+        .env("WLR_RENDERER", "pixman")
+        .env("WLR_HEADLESS_OUTPUTS", "3")
+        .env("HIBIKI_NO_XWAYLAND", "1")
+        .env_remove("HIBIKI_CONFIG")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    let mut wm = cmd.spawn().expect("spawn hibiki");
+    let rx = spawn_line_reader(wm.stdout.take().unwrap());
+    let wl = wait_for_line(&rx, Duration::from_secs(10), |l| l.starts_with("WAYLAND_DISPLAY="))
+        .trim_start_matches("WAYLAND_DISPLAY=")
+        .trim()
+        .to_string();
+    let ctl = wait_for_line(&rx, Duration::from_secs(10), |l| l.starts_with("HIBIKI_CTL="))
+        .trim_start_matches("HIBIKI_CTL=")
+        .trim()
+        .to_string();
+    (wm, rx, wl, ctl)
+}
+
+#[test]
+fn m18_three_monitor_output_config_and_per_output_layer_bar() {
+    let rt = TempDir::new("3mon_bar");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let bar_bin = build_layer_bar_client(rt.path());
+
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), "", &[]);
+
+    // 3 出力すべてにトップバー (height=42, exclusive_zone=42) を張る
+    let mut bar = Command::new(&bar_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bar");
+    let bar_rx = spawn_line_reader(bar.stdout.take().unwrap());
+
+    // 全 3 本のバーが 7664px ではなく、各モニタ単体の 1920x42 で configure されること
+    let mut seen = [false; 3];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !seen.iter().all(|&b| b) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for all 3 bars: {:?}", seen);
+        let line = wait_for_line(&bar_rx, rem, |l| l.starts_with("bar "));
+        assert!(
+            line.ends_with(" configured 1920 42"),
+            "expected per-output 1920x42 bar, got: {}",
+            line
+        );
+        let idx: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        seen[idx] = true;
+    }
+
+    // ws1 (HEADLESS-1), ws2 (HEADLESS-2), ws3 (HEADLESS-3) に 1 枚ずつクライアントを配置
+    let mut c1 = Command::new(&client_bin).env("XDG_RUNTIME_DIR", rt.path()).env("WAYLAND_DISPLAY", &wl).stdout(Stdio::piped()).spawn().unwrap();
+    let c1_rx = spawn_line_reader(c1.stdout.take().unwrap());
+    let id1 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c1_rx, Duration::from_secs(5), |l| l == "configured 1920 1038");
+
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 50", "hibiki: ctl key"); // Mod4+2
+    let mut c2 = Command::new(&client_bin).env("XDG_RUNTIME_DIR", rt.path()).env("WAYLAND_DISPLAY", &wl).stdout(Stdio::piped()).spawn().unwrap();
+    let c2_rx = spawn_line_reader(c2.stdout.take().unwrap());
+    let id2 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c2_rx, Duration::from_secs(5), |l| l == "configured 1920 1038");
+
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 51", "hibiki: ctl key"); // Mod4+3
+    let mut c3 = Command::new(&client_bin).env("XDG_RUNTIME_DIR", rt.path()).env("WAYLAND_DISPLAY", &wl).stdout(Stdio::piped()).spawn().unwrap();
+    let c3_rx = spawn_line_reader(c3.stdout.take().unwrap());
+    let id3 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c3_rx, Duration::from_secs(5), |l| l == "configured 1920 1038");
+
+    let info = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(find_view_line(&info, id1), format!("hibiki: view {} ws 1 float 0 fullscreen 0 geom 0 42 1920 1038", id1));
+    assert_eq!(find_view_line(&info, id2), format!("hibiki: view {} ws 2 float 0 fullscreen 0 geom 1920 42 1920 1038", id2));
+    assert_eq!(find_view_line(&info, id3), format!("hibiki: view {} ws 3 float 0 fullscreen 0 geom 3840 42 1920 1038", id3));
+
+    for mut ch in [c1, c2, c3, bar] {
+        let _ = ch.kill();
+        let _ = wait_with_timeout(&mut ch, Duration::from_secs(5));
+    }
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_pointer_surface_relative_motion_and_virtual_keyboard_global() {
+    let rt = TempDir::new("ptr_rel_vkb");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let bar_bin = build_layer_bar_client(rt.path());
+
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), "", &[]);
+
+    let mut bar = Command::new(&bar_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let bar_rx = spawn_line_reader(bar.stdout.take().unwrap());
+    for _ in 0..3 {
+        wait_for_line(&bar_rx, Duration::from_secs(5), |l| l.ends_with(" configured 1920 42"));
+    }
+
+    // 2 枚目モニタ (ws2, geom 1920 42 1920 1038) にクライアントを出す
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 50", "hibiki: ctl key");
+    let mut c2 = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c2_rx = spawn_line_reader(c2.stdout.take().unwrap());
+    // zwp_virtual_keyboard_manager_v1 が Wayland global に公開されていること
+    wait_for_line(&c2_rx, Duration::from_secs(5), |l| l == "global zwp_virtual_keyboard_manager_v1");
+    wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map "));
+    wait_for_line(&c2_rx, Duration::from_secs(5), |l| l == "configured 1920 1038");
+
+    // グローバル座標 (2020, 142) へポインタ移動 -> サーフェス (1920, 42) 基準の相対座標 (100, 100) で enter
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2020 142", "hibiki: ctl pointer-move");
+    wait_for_line(&c2_rx, Duration::from_secs(5), |l| l == "pointer-enter 100 100");
+    // 同じサーフェス内で (2070, 192) へ移動 -> 相対座標 (150, 150) で motion が届くこと（グローバル座標ずれ再発防止）
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2070 192", "hibiki: ctl pointer-move");
+    wait_for_line(&c2_rx, Duration::from_secs(5), |l| l == "pointer-motion 150 150");
+
+    for mut ch in [c2, bar] {
+        let _ = ch.kill();
+        let _ = wait_with_timeout(&mut ch, Duration::from_secs(5));
+    }
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_cursor_monitor_spawn_and_cross_monitor_move() {
+    let rt = TempDir::new("cursor_spawn");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let marker = rt.path().join("spawned.txt");
+    let term_cmd = format!("printf ok > {}", marker.display());
+
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(
+        rt.path(),
+        "",
+        &[("HIBIKI_TERM", &term_cmd)],
+    );
+
+    // 初期 ws=1 (左モニタ) だが、カーソルを真ん中モニタ (x=2100, y=300) に置いて Mod4+Return
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2100 300", "hibiki: ctl pointer-move");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 65293", "hibiki: ctl key");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if fs::read_to_string(&marker).ok().as_deref() == Some("ok") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "term marker not created");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // この時点で current_ws は真ん中モニタの ws 2 に切り替わっているので、起動したクライアントは ws 2 (x=1920) に出る
+    let mut c = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c_rx = spawn_line_reader(c.stdout.take().unwrap());
+    let id = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l == "configured 1920 1080");
+
+    let info = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(find_view_line(&info, id), format!("hibiki: view {} ws 2 float 0 fullscreen 0 geom 1920 0 1920 1080", id));
+
+    // Mod4+Shift+3 (# = 35) で右モニタ (ws 3) へ送ると、即座に x=3840 に再配置されること
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 35", "hibiki: ctl key");
+    let info2 = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(find_view_line(&info2, id), format!("hibiki: view {} ws 3 float 0 fullscreen 0 geom 3840 0 1920 1080", id));
+
+    let _ = c.kill();
+    let _ = wait_with_timeout(&mut c, Duration::from_secs(5));
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_scratchpad_list_and_show_by_id() {
+    let rt = TempDir::new("scratch_menu");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), "", &[]);
+
+    let mut c1 = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("TEST_APP_ID", "org.wezfurlong.wezterm")
+        .env("TEST_TITLE", "Terminal 1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c1_rx = spawn_line_reader(c1.stdout.take().unwrap());
+    let id1 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c1_rx, Duration::from_secs(5), |l| l.starts_with("configured "));
+
+    // Mod4+Shift+minus (underscore = 95) で id1 をスクラッチパッドへ
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 95", "hibiki: ctl key");
+
+    let mut c2 = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("TEST_APP_ID", "google-chrome")
+        .env("TEST_TITLE", "Browser 2")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c2_rx = spawn_line_reader(c2.stdout.take().unwrap());
+    let id2 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c2_rx, Duration::from_secs(5), |l| l.starts_with("configured "));
+
+    // id2 もスクラッチパッドへ
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 95", "hibiki: ctl key");
+
+    // scratch-list で 2 件とも <id>\t<app>\t<title> で取得できること
+    let list_path = rt.path().join("scratch.tsv");
+    let cmd = format!("scratch-list {}", list_path.display());
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, &cmd, "hibiki: ctl scratch-list");
+    let content = fs::read_to_string(&list_path).expect("read scratch.tsv");
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 2, "unexpected scratch.tsv: {:?}", content);
+    assert!(lines.contains(&format!("{}\torg.wezfurlong.wezterm\tTerminal 1", id1).as_str()), "{:?}", lines);
+    assert!(lines.contains(&format!("{}\tgoogle-chrome\tBrowser 2", id2).as_str()), "{:?}", lines);
+
+    // 真ん中モニタ (ws 2, x=1920..3840) にカーソルを置いて、先に入れた id1 を指定表示する
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2100 300", "hibiki: ctl pointer-move");
+    let show_cmd = format!("scratch-show {}", id1);
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, &show_cmd, "hibiki: ctl scratch-show");
+
+    let info = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info, id1),
+        format!("hibiki: view {} ws 2 float 1 fullscreen 0 geom 2016 54 1728 972", id1)
+    );
+    assert!(info.iter().any(|l| l == &format!("hibiki: focused {}", id1)), "{:?}", info);
+
+    for mut ch in [c1, c2] {
+        let _ = ch.kill();
+        let _ = wait_with_timeout(&mut ch, Duration::from_secs(5));
+    }
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_clipboard_wl_copy_paste_and_snap_special_keys() {
+    let rt = TempDir::new("clip_snap");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let print_marker = rt.path().join("print.txt");
+    let vol_marker = rt.path().join("vol.txt");
+    let extra_cfg = format!(
+        "bindsym Print exec printf shot > {}\n\
+         bindsym XF86AudioRaiseVolume exec printf vol > {}\n\
+         bindsym Mod4+Alt+Left snap left\n\
+         bindsym Mod4+Alt+Right snap right\n\
+         bindsym Mod4+Alt+Up fullscreen enable\n\
+         bindsym Mod4+Alt+Down floating disable\n",
+        print_marker.display(),
+        vol_marker.display(),
+    );
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), &extra_cfg, &[]);
+
+    // 1) 実バイナリ wl-copy / wl-paste でクリップボード (data-control + request_set_selection) を検証
+    let mut copy_child = Command::new("wl-copy")
+        .arg("hibiki-clipboard-ok-日本語")
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wl-copy");
+    // wl-copy はデフォルトでバックグラウンドにフォークする
+    let copy_status = wait_with_timeout(&mut copy_child, Duration::from_secs(5));
+    assert!(copy_status.success(), "wl-copy failed: {:?}", copy_status);
+
+    let paste_out = Command::new("wl-paste")
+        .arg("--no-newline")
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .output()
+        .expect("run wl-paste");
+    assert!(
+        paste_out.status.success(),
+        "wl-paste failed: {}",
+        String::from_utf8_lossy(&paste_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&paste_out.stdout),
+        "hibiki-clipboard-ok-日本語"
+    );
+
+    // 2) Print (65377) と XF86AudioRaiseVolume (269025043) のキーバインドを検証
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 0 65377", "hibiki: ctl key");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 0 269025043", "hibiki: ctl key");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if fs::read_to_string(&print_marker).ok().as_deref() == Some("shot")
+            && fs::read_to_string(&vol_marker).ok().as_deref() == Some("vol")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Print/XF86Audio markers not created");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 3) Windows 風スナップ (Mod4+Alt = 64|8 = 72) を検証（ws 1 = x=0..1920 で実行）
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 49", "hibiki: ctl key");
+    let mut c = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c_rx = spawn_line_reader(c.stdout.take().unwrap());
+    let id = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l.starts_with("configured "));
+
+    // Mod4+Alt+Left (65361) -> 左半分
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 72 65361", "hibiki: ctl key");
+    let info_l = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info_l, id),
+        format!("hibiki: view {} ws 1 float 1 fullscreen 0 geom 0 0 960 1080", id)
+    );
+
+    // Mod4+Alt+Right (65363) -> 右半分
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 72 65363", "hibiki: ctl key");
+    let info_r = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info_r, id),
+        format!("hibiki: view {} ws 1 float 1 fullscreen 0 geom 960 0 960 1080", id)
+    );
+
+    // Mod4+Alt+Up (65362) -> fullscreen enable
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 72 65362", "hibiki: ctl key");
+    let info_u = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info_u, id),
+        format!("hibiki: view {} ws 1 float 1 fullscreen 1 geom 0 0 1920 1080", id)
+    );
+
+    // Mod4+Alt+Down (65364) -> floating disable
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 72 65364", "hibiki: ctl key");
+    let info_d = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info_d, id),
+        format!("hibiki: view {} ws 1 float 0 fullscreen 1 geom 0 0 1920 1080", id)
+    );
+
+    let _ = c.kill();
+    let _ = wait_with_timeout(&mut c, Duration::from_secs(5));
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_slurp_drag_grim_wl_copy_png() {
+    let rt = TempDir::new("slurp_grim");
+    let ctl = build_ctl_client(rt.path());
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), "", &[]);
+
+    // ヘッドレス環境では物理マウスが無いため、先にポインタ能力を有効化する
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 50 50", "hibiki: ctl pointer-move");
+
+    // 実際に slurp を起動し、ポインタ移動 -> 左押下 -> ドラッグ -> 左離す で範囲選択する
+    let slurp = Command::new("slurp")
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn slurp");
+
+    // slurp のオーバーレイレイヤーにフォーカスが移るのを待つ
+    wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: layer-focus "));
+    thread::sleep(Duration::from_millis(100));
+
+    // BTN_LEFT = 272, PRESSED = 1, RELEASED = 0
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 100 120", "hibiki: ctl pointer-move");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-button 272 1", "hibiki: ctl pointer-button");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 340 270", "hibiki: ctl pointer-move");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-button 272 0", "hibiki: ctl pointer-button");
+
+    let slurp_out = slurp.wait_with_output().expect("wait slurp");
+    assert!(
+        slurp_out.status.success(),
+        "slurp failed: {}",
+        String::from_utf8_lossy(&slurp_out.stderr)
+    );
+    let geom = String::from_utf8_lossy(&slurp_out.stdout).trim().to_string();
+    assert_eq!(geom, "100,120 241x151", "unexpected slurp geometry: {:?}", geom);
+
+    // 取得した矩形を grim -g で撮影し、wl-copy 経由でクリップボードへ入れ、wl-paste で PNG を検証
+    let grim_out = Command::new("grim")
+        .args(["-g", &geom, "-"])
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .output()
+        .expect("run grim");
+    assert!(
+        grim_out.status.success(),
+        "grim failed: {}",
+        String::from_utf8_lossy(&grim_out.stderr)
+    );
+    assert!(grim_out.stdout.starts_with(b"\x89PNG\r\n\x1a\n"), "grim did not output PNG");
+
+    let mut copy = Command::new("wl-copy")
+        .args(["--type", "image/png"])
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wl-copy png");
+    use std::io::Write;
+    copy.stdin.take().unwrap().write_all(&grim_out.stdout).unwrap();
+    let copy_status = wait_with_timeout(&mut copy, Duration::from_secs(5));
+    assert!(copy_status.success(), "wl-copy png failed: {:?}", copy_status);
+
+    let paste = Command::new("wl-paste")
+        .args(["--type", "image/png"])
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .output()
+        .expect("run wl-paste png");
+    assert!(
+        paste.status.success(),
+        "wl-paste png failed: {}",
+        String::from_utf8_lossy(&paste.stderr)
+    );
+    assert_eq!(paste.stdout, grim_out.stdout, "pasted PNG bytes mismatch");
+
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_numlock_mods_popup_fullscreen_and_gaps() {
+    let rt = TempDir::new("popup_fs_gaps");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(
+        rt.path(),
+        "",
+        &[("HIBIKI_GAPS_INNER", "8"), ("HIBIKI_GAPS_OUTER", "6")],
+    );
+
+    // 1) TEST_POPUP=1 のクライアントが xdg_popup を作成・コミット・破棄しても落ちないこと + gaps outer=6 の確認
+    let mut c1 = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("TEST_POPUP", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c1_rx = spawn_line_reader(c1.stdout.take().unwrap());
+    let id1 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c1_rx, Duration::from_secs(5), |l| l == "popup-ok");
+
+    let info1 = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info1, id1),
+        format!("hibiki: view {} ws 1 float 0 fullscreen 0 geom 6 6 1908 1068", id1)
+    );
+
+    // 2) NumLock(16) + CapsLock(2) が混ざった Mod4+2 (64|16|2 = 82, '2'=50) で ws 2 へ切り替わること
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 82 50", "hibiki: ctl key");
+    // ws 2 に TEST_REQ_FS=1 のクライアントを出すと request_fullscreen で全画面化されること
+    let mut c2 = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("TEST_REQ_FS", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c2_rx = spawn_line_reader(c2.stdout.take().unwrap());
+    let id2 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c2_rx, Duration::from_secs(5), |l| l == "req-fs-sent");
+
+    let info2 = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info2, id2),
+        format!("hibiki: view {} ws 2 float 0 fullscreen 1 geom 1920 0 1920 1080", id2)
+    );
+
+    for mut ch in [c1, c2] {
+        let _ = ch.kill();
+        let _ = wait_with_timeout(&mut ch, Duration::from_secs(5));
+    }
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_sway_ipc_waybar_workspaces_and_tree() {
+    let rt = TempDir::new("sway_ipc");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), "", &[]);
+
+    // SWAYSOCK ソケットファイルを検出
+    let swaysock = fs::read_dir(rt.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.starts_with("hibiki-ipc.") && s.ends_with(".sock"))
+                .unwrap_or(false)
+        })
+        .expect("SWAYSOCK socket not created");
+
+    // 1) swaymsg -t get_workspaces で ws 1, 2, 3 が返ること
+    let ws_out = Command::new("swaymsg")
+        .args(["-r", "-s", swaysock.to_str().unwrap(), "-t", "get_workspaces"])
+        .output()
+        .expect("swaymsg get_workspaces");
+    assert!(
+        ws_out.status.success(),
+        "swaymsg get_workspaces failed: {}",
+        String::from_utf8_lossy(&ws_out.stderr)
+    );
+    let compact = |b: &[u8]| -> String {
+        String::from_utf8_lossy(b).chars().filter(|c| !c.is_whitespace()).collect()
+    };
+    let ws_json = compact(&ws_out.stdout);
+    assert!(ws_json.contains("\"num\":1") && ws_json.contains("\"focused\":true"), "{}", ws_json);
+    assert!(ws_json.contains("\"num\":2") && ws_json.contains("\"visible\":true"), "{}", ws_json);
+    assert!(ws_json.contains("\"num\":3"), "{}", ws_json);
+
+    // 2) ws 1 にウィンドウを開き、swaymsg -t get_tree で app_id / name が取れること
+    let mut c1 = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("TEST_APP_ID", "org.wezfurlong.wezterm")
+        .env("TEST_TITLE", "Work")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c1_rx = spawn_line_reader(c1.stdout.take().unwrap());
+    let _id1 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c1_rx, Duration::from_secs(5), |l| l.starts_with("configured "));
+
+    let tree_out = Command::new("swaymsg")
+        .args(["-r", "-s", swaysock.to_str().unwrap(), "-t", "get_tree"])
+        .output()
+        .expect("swaymsg get_tree");
+    assert!(tree_out.status.success(), "{}", String::from_utf8_lossy(&tree_out.stderr));
+    let tree_json = compact(&tree_out.stdout);
+    assert!(tree_json.contains("\"app_id\":\"org.wezfurlong.wezterm\""), "{}", tree_json);
+    assert!(tree_json.contains("\"name\":\"Work\""), "{}", tree_json);
+
+    // 3) swaymsg workspace number 2 で ws 2 に切り替わること
+    let sw_out = Command::new("swaymsg")
+        .args(["-s", swaysock.to_str().unwrap(), "workspace", "number", "2"])
+        .output()
+        .expect("swaymsg workspace number 2");
+    assert!(sw_out.status.success(), "{}", String::from_utf8_lossy(&sw_out.stderr));
+
+    let ws_out2 = Command::new("swaymsg")
+        .args(["-r", "-s", swaysock.to_str().unwrap(), "-t", "get_workspaces"])
+        .output()
+        .expect("swaymsg get_workspaces after switch");
+    let ws_json2 = compact(&ws_out2.stdout);
+    assert!(
+        ws_json2.contains("\"num\":2,\"name\":\"2\",\"visible\":true,\"focused\":true"),
+        "{}",
+        ws_json2
+    );
+
+    // 4) ws 1 に戻してスクラッチパッドへ退避すると __i3_scratch.floating_nodes に載ること
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 49", "hibiki: ctl key");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 95", "hibiki: ctl key");
+    let tree_out2 = Command::new("swaymsg")
+        .args(["-r", "-s", swaysock.to_str().unwrap(), "-t", "get_tree"])
+        .output()
+        .expect("swaymsg get_tree scratch");
+    let tree_json2 = compact(&tree_out2.stdout);
+    assert!(tree_json2.contains("\"__i3_scratch\"") && tree_json2.contains("\"scratchpad_state\":\"fresh\""), "{}", tree_json2);
+
+    // 5) 本物の waybar を sway/mode, sway/scratchpad, sway/window 付き設定で起動し
+    //    "Socket path is empty" も "Unable to subscribe ipc event" も 0 件であること
+    let wb_cfg = rt.path().join("waybar.json");
+    fs::write(&wb_cfg, r#"{"modules-left":["sway/mode","sway/scratchpad","sway/window"]}"#).unwrap();
+    let mut bar = Command::new("waybar")
+        .args(["-c", wb_cfg.to_str().unwrap()])
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("SWAYSOCK", &swaysock)
+        .env("I3SOCK", &swaysock)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn waybar");
+    thread::sleep(Duration::from_millis(800));
+    let _ = bar.kill();
+    let bar_out = bar.wait_with_output().expect("wait waybar");
+    let bar_log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&bar_out.stdout),
+        String::from_utf8_lossy(&bar_out.stderr)
+    );
+    assert!(!bar_log.contains("Socket path is empty"), "waybar failed to connect SWAYSOCK:\n{}", bar_log);
+    assert!(!bar_log.contains("Unable to subscribe ipc event"), "waybar failed to subscribe SWAYSOCK:\n{}", bar_log);
+
+    let _ = c1.kill();
+    let _ = wait_with_timeout(&mut c1, Duration::from_secs(5));
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m19_scenefx_effects_and_pointer_hit() {
+    let rt = TempDir::new("scenefx_all");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(
+        rt.path(),
+        "",
+        &[
+            ("HIBIKI_GAPS_INNER", "8"),
+            ("HIBIKI_GAPS_OUTER", "6"),
+            ("HIBIKI_CORNER_RADIUS", "14"),
+            ("HIBIKI_BLUR", "1"),
+            ("HIBIKI_SHADOW", "1"),
+            ("HIBIKI_OPACITY_RULES", "org.wezfurlong.wezterm=0.85;google-chrome=0.90"),
+        ],
+    );
+
+    let mut c1 = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("TEST_APP_ID", "org.wezfurlong.wezterm")
+        .env("TEST_TITLE", "FX WezTerm")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c1_rx = spawn_line_reader(c1.stdout.take().unwrap());
+    let id1 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c1_rx, Duration::from_secs(5), |l| l == "deco-mode 2");
+    wait_for_line(&c1_rx, Duration::from_secs(5), |l| l == "configured 1908 1068");
+
+    // scenefx の WLR_SCENE_NODE_BUFFER (= 3) に対してポインタヒットが正しく届くこと
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 106 106", "hibiki: ctl pointer-move");
+    wait_for_line(&c1_rx, Duration::from_secs(5), |l| l == "pointer-enter 100 100");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 156 156", "hibiki: ctl pointer-move");
+    wait_for_line(&c1_rx, Duration::from_secs(5), |l| l == "pointer-motion 150 150");
+
+    // 全画面切替・解除・アンマップでシャドウ・角丸更新がクラッシュしないこと
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 102", "hibiki: ctl key");
+    let info_fs = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(find_view_line(&info_fs, id1), format!("hibiki: view {} ws 1 float 0 fullscreen 1 geom 0 0 1920 1080", id1));
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 102", "hibiki: ctl key");
+    let info_back = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(find_view_line(&info_back, id1), format!("hibiki: view {} ws 1 float 0 fullscreen 0 geom 6 6 1908 1068", id1));
+
+    let _ = c1.kill();
+    let _ = wait_with_timeout(&mut c1, Duration::from_secs(5));
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_focus_follows_mouse_across_monitors() {
+    let rt = TempDir::new("ffm_3mon");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), "", &[]);
+
+    // ws 1 (左モニタ x=0..1920) に c1 を開く
+    let mut c1 = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c1_rx = spawn_line_reader(c1.stdout.take().unwrap());
+    let id1 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c1_rx, Duration::from_secs(5), |l| l.starts_with("configured "));
+
+    // ws 2 (真ん中モニタ x=1920..3840) に切り替えて c2 を開く -> フォーカスは id2
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 50", "hibiki: ctl key");
+    let mut c2 = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c2_rx = spawn_line_reader(c2.stdout.take().unwrap());
+    let id2 = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c2_rx, Duration::from_secs(5), |l| l.starts_with("configured "));
+
+    let info_before = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert!(info_before.iter().any(|l| l == &format!("hibiki: focused {}", id2)), "{:?}", info_before);
+
+    // クリックせず、カーソルを左モニタ (x=500, y=500) へ動かすだけで id1 へフォーカスが移ること
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 500 500", "hibiki: ctl pointer-move");
+    let info_left = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert!(info_left.iter().any(|l| l == &format!("hibiki: focused {}", id1)), "{:?}", info_left);
+
+    // 再び真ん中モニタ (x=2500, y=500) へ動かすだけで id2 へ戻ること
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2500 500", "hibiki: ctl pointer-move");
+    let info_mid = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert!(info_mid.iter().any(|l| l == &format!("hibiki: focused {}", id2)), "{:?}", info_mid);
+
+    for mut ch in [c1, c2] {
+        let _ = ch.kill();
+        let _ = wait_with_timeout(&mut ch, Duration::from_secs(5));
+    }
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_ctrl_shift_i_slurp_2nd_monitor_and_data_device_paste() {
+    let rt = TempDir::new("t21_ctrl_shift_i");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let extra_cfg = "bindsym Control+Shift+i exec grim -g \"$(slurp)\" - | wl-copy\n";
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), extra_cfg, &[]);
+
+    // 2 枚目モニタ (ws 2) に wl_data_device 対応クライアントを開く
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 50", "hibiki: ctl key");
+    let mut c2 = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c2_rx = spawn_line_reader(c2.stdout.take().unwrap());
+    wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map "));
+    wait_for_line(&c2_rx, Duration::from_secs(5), |l| l.starts_with("configured "));
+
+    // ポインタ能力を有効化しつつ 2 枚目モニタへ移動
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2100 300", "hibiki: ctl pointer-move");
+
+    // Control(4)+Shift(1)=5, 'I'=73 -> bindsym Control+Shift+i 経由で grim -g "$(slurp)" - | wl-copy を起動
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 5 73", "hibiki: ctl key");
+    wait_for_line(&wm_rx, Duration::from_secs(5), |l| l == "hibiki: layer-focus selection");
+    thread::sleep(Duration::from_millis(100));
+
+    // 2 枚目モニタ上で wm_handle_button 経由のドラッグ選択 -> 離す
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2100 300", "hibiki: ctl pointer-move");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-button 272 1", "hibiki: ctl pointer-button");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2400 500", "hibiki: ctl pointer-move");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-button 272 0", "hibiki: ctl pointer-button");
+
+    // slurp が終了してフォーカスが戻り、一般クライアント c2 に image/png の wl_data_offer が届くこと
+    wait_for_line(&wm_rx, Duration::from_secs(5), |l| l == "hibiki: layer-focus none");
+    wait_for_line(&c2_rx, Duration::from_secs(5), |l| l == "data-offer image/png");
+
+    // wl-paste でも PNG バイト列が取得できること
+    let paste = Command::new("wl-paste")
+        .args(["--type", "image/png"])
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .output()
+        .expect("wl-paste image/png");
+    assert!(paste.status.success(), "{}", String::from_utf8_lossy(&paste.stderr));
+    assert!(paste.stdout.starts_with(b"\x89PNG\r\n\x1a\n"), "not PNG bytes");
+
+    let _ = c2.kill();
+    let _ = wait_with_timeout(&mut c2, Duration::from_secs(5));
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_assign_workspace_and_for_window_fullscreen() {
+    let rt = TempDir::new("assign_waydroid");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let extra_cfg = "workspace 4 output HEADLESS-1\n\
+                     assign [app_id=\"Waydroid\"] workspace number 4\n\
+                     for_window [app_id=\"Waydroid\"] fullscreen enable\n";
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), extra_cfg, &[]);
+
+    // ws 1 にいる状態で app_id="Waydroid" を開くと自動で ws 4 + fullscreen=1 になること
+    let mut c = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("TEST_APP_ID", "Waydroid")
+        .env("TEST_TITLE", "Waydroid")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c_rx = spawn_line_reader(c.stdout.take().unwrap());
+    let id = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l.starts_with("configured "));
+
+    let info = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info, id),
+        format!("hibiki: view {} ws 4 float 0 fullscreen 1 geom 0 0 1920 1080", id)
+    );
+
+    let _ = c.kill();
+    let _ = wait_with_timeout(&mut c, Duration::from_secs(5));
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_slurp_cross_monitor_drag_release() {
+    let rt = TempDir::new("slurp_cross_mon");
+    let ctl = build_ctl_client(rt.path());
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), "", &[]);
+
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2100 300", "hibiki: ctl pointer-move");
+
+    let mut slurp = Command::new("slurp")
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn slurp");
+
+    wait_for_line(&wm_rx, Duration::from_secs(5), |l| l == "hibiki: layer-focus selection");
+    thread::sleep(Duration::from_millis(100));
+
+    // モニタ2 (x=2100) で左ボタン押下し、モニタ境界を跨いでモニタ1 (x=1800) へドラッグしてから離す。
+    // implicit pointer grab が効いていれば、ボタン解放が押下先サーフェスに届き slurp が確実に終了する。
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2100 300", "hibiki: ctl pointer-move");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-button 272 1", "hibiki: ctl pointer-button");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 1800 500", "hibiki: ctl pointer-move");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-button 272 0", "hibiki: ctl pointer-button");
+
+    let status = wait_with_timeout(&mut slurp, Duration::from_secs(5));
+    assert!(status.success(), "slurp stuck or failed on cross-monitor drag: {:?}", status);
+    wait_for_line(&wm_rx, Duration::from_secs(5), |l| l == "hibiki: layer-focus none");
+
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+#[test]
+fn m18_drag_release_in_outer_gap_sends_frame_before_leave() {
+    let rt = TempDir::new("drag_outer_gap");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(
+        rt.path(),
+        "",
+        &[("HIBIKI_GAPS_OUTER", "18")],
+    );
+
+    let mut c = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("TEST_PTR_EVENTS", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c_rx = spawn_line_reader(c.stdout.take().unwrap());
+    wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map "));
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l.starts_with("configured "));
+
+    // ウィンドウ内 (500, 500) で左ボタン押下 -> 画面上の外周余白 (500, 5) へドラッグ -> 左ボタン解放
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 500 500", "hibiki: ctl pointer-move");
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l.starts_with("pointer-enter "));
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-button 272 1", "hibiki: ctl pointer-button");
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l == "pointer-button 272 1");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 500 5", "hibiki: ctl pointer-move");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-button 272 0", "hibiki: ctl pointer-button");
+
+    // 解放後、pointer-leave より前に必ず pointer-button 272 0 と pointer-frame が届くこと
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l == "pointer-button 272 0");
+    let next_ev = wait_for_line(&c_rx, Duration::from_secs(5), |l| {
+        l == "pointer-frame" || l == "pointer-leave"
+    });
+    assert_eq!(
+        next_ev, "pointer-frame",
+        "expected pointer-frame before pointer-leave on release outside window, got: {}",
+        next_ev
+    );
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l == "pointer-leave");
+
+    let _ = c.kill();
+    let _ = wait_with_timeout(&mut c, Duration::from_secs(5));
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}

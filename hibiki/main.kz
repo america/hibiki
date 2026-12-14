@@ -1,0 +1,548 @@
+// hibiki: wlroots + wayland-server を使ったミニ Wayland コンポジタ本体
+
+use "wm.kz"
+use "config.kz"
+use "wlr_glue.kz"
+use "multi_output.kz"
+use "ipc.kz"
+use "fx.kz"
+
+ws_layout_bits: int = 0
+resize_mode: int = 0
+
+retile() {
+    tabbed = layout_is_tabbed(ws_layout_bits, hibiki_current_workspace())
+    count = hibiki_tile_count()
+    gap_out = desktop_ext_gap_env("HIBIKI_GAPS_OUTER")
+    gap_in = desktop_ext_gap_env("HIBIKI_GAPS_INNER")
+    w = hibiki_usable_width() - gap_out * 2
+    h = hibiki_usable_height() - gap_out * 2
+    ox = hibiki_usable_x() + gap_out
+    oy = hibiki_usable_y() + gap_out
+    if w < 100 {
+        w = hibiki_usable_width()
+        ox = hibiki_usable_x()
+        gap_in = 0
+    }
+    if h < 100 {
+        h = hibiki_usable_height()
+        oy = hibiki_usable_y()
+        gap_in = 0
+    }
+    i = 0
+    while i < count {
+        view_id = hibiki_tile_id_at(i)
+        if hibiki_view_fullscreen(view_id) {
+            hibiki_set_geometry(view_id, hibiki_output_x(), hibiki_output_y(), hibiki_output_width(), hibiki_output_height())
+        } else if tabbed {
+            hibiki_set_geometry(view_id, ox, oy, w, h)
+        } else {
+            tx = ox + tile_x(i, count, w)
+            ty = oy + tile_y(i, count, h)
+            tw = tile_w(i, count, w)
+            th = tile_h(i, count, h)
+            if gap_in > 0 and count > 1 {
+                half = gap_in / 2
+                if i > 0 {
+                    tx = tx + half
+                    tw = tw - half
+                }
+                if i + 1 < count {
+                    tw = tw - (gap_in - half)
+                }
+            }
+            hibiki_set_geometry(view_id, tx, ty, tw, th)
+        }
+        i = i + 1
+    }
+    if tabbed {
+        focused = hibiki_focused_view()
+        if focused != 0 {
+            hibiki_focus_view(focused)
+        }
+    }
+}
+
+on_toplevel_map(view_id: int) {
+    app = hibiki_view_app_name(view_id)
+    assigned_ws = config_assign_ws_for(app)
+    if assigned_ws >= 1 and assigned_ws <= 10 and assigned_ws != hibiki_view_workspace(view_id) {
+        hibiki_set_view_workspace(view_id, assigned_ws)
+    }
+    if config_for_window_fullscreen(app) {
+        hibiki_set_fullscreen(view_id, true)
+    }
+    retile()
+    if hibiki_view_workspace(view_id) == hibiki_current_workspace() {
+        hibiki_focus_view(view_id)
+    }
+    print("hibiki: map " + to_str(view_id))
+    c_fflush(null)
+    hibiki_ipc_notify_window()
+}
+
+on_toplevel_unmap(view_id: int) {
+    retile()
+    count = hibiki_view_count()
+    if count > 0 and hibiki_focused_view() == 0 {
+        hibiki_focus_view(hibiki_view_id_at(0))
+    }
+    print("hibiki: unmap " + to_str(view_id))
+    c_fflush(null)
+    hibiki_ipc_notify_window()
+}
+
+on_key(mods: int, keysym: int, pressed: bool) bool {
+    if not pressed {
+        return false
+    }
+    if resize_mode != 0 {
+        return handle_resize_key(mods, keysym)
+    }
+    action = classify_key_action(mods, keysym)
+    if action == 1 {
+        hibiki_terminate()
+        return true
+    }
+    if action == 2 {
+        count = hibiki_view_count()
+        if count > 0 {
+            current = hibiki_focused_view()
+            i = 0
+            while i < count {
+                if hibiki_view_id_at(i) == current {
+                    next = (i + 1) % count
+                    hibiki_focus_view(hibiki_view_id_at(next))
+                    break
+                }
+                i = i + 1
+            }
+        }
+        return true
+    }
+    if action == 3 {
+        view_id = hibiki_focused_view()
+        if view_id != 0 {
+            hibiki_close_view(view_id)
+        }
+        return true
+    }
+    if action == 4 {
+        term = env("HIBIKI_TERM")
+        if term == "" {
+            term = "foot"
+        }
+        hibiki_spawn(term)
+        return true
+    }
+    bound = bind_lookup(config_binds, mods, keysym)
+    if bound != "" {
+        return run_bind_line(bound)
+    }
+    mod4 = classify_mod4_action(mods, keysym)
+    if mod4 != 0 {
+        return perform_mod4_action(mod4, keysym)
+    }
+    return false
+}
+
+// リサイズモード中のキーを処理する。モード中は全キーを WM が消費する。
+handle_resize_key(mods: int, keysym: int) bool {
+    if keysym == 65293 or keysym == 65307 {
+        wm_set_resize_mode(false)
+        return true
+    }
+    dw = resize_delta_w(keysym)
+    dh = resize_delta_h(keysym)
+    if dw != 0 or dh != 0 {
+        id = hibiki_focused_view()
+        if id != 0 {
+            hibiki_resize_view(id, dw, dh)
+        }
+    }
+    return true
+}
+
+// モード遷移のときだけ観測行を出す（同一状態は no-op）。
+wm_set_resize_mode(on: bool) {
+    if on {
+        if resize_mode != 0 {
+            return
+        }
+        resize_mode = 1
+        print("hibiki: mode resize")
+        c_fflush(null)
+        hibiki_ipc_notify_mode()
+        return
+    }
+    if resize_mode == 0 {
+        return
+    }
+    resize_mode = 0
+    print("hibiki: mode default")
+    c_fflush(null)
+    hibiki_ipc_notify_mode()
+}
+
+// Mod4 アクションの引数引き出し。on_key と ctl の "key" コマンドの共通経路。
+// keysym はアクション 10/11 のワークスペース番号引き出しに使う。
+perform_mod4_action(action: int, keysym: int) bool {
+    if action == 26 {
+        return perform_wm_action(26, 2)
+    }
+    if action == 29 {
+        return perform_wm_action(29, 1)
+    }
+    if action == 27 or action == 28 or action == 30 {
+        return perform_wm_action(action, 0)
+    }
+    return perform_wm_action(action, workspace_of_keysym(keysym))
+}
+
+// Mod4 アクションの実体。認識済みは true（クライアントへ流さない）、未認識は false。
+perform_wm_action(action: int, arg: int) bool {
+    if action == 23 {
+        hibiki_terminate()
+        return true
+    }
+    if action == 22 {
+        id = hibiki_focused_view()
+        if id != 0 {
+            hibiki_close_view(id)
+        }
+        return true
+    }
+    if action == 24 {
+        multi_output_sync_ws_at_cursor()
+        term = env("HIBIKI_TERM")
+        if term == "" {
+            term = "wezterm"
+        }
+        hibiki_spawn(term)
+        return true
+    }
+    if action == 25 {
+        multi_output_sync_ws_at_cursor()
+        menu = env("HIBIKI_MENU")
+        if menu == "" {
+            menu = "wofi --show drun"
+        }
+        hibiki_spawn(menu)
+        return true
+    }
+    if action == 10 {
+        n = arg
+        if n != 0 and n != hibiki_current_workspace() {
+            hibiki_switch_workspace(n)
+            retile()
+            count = hibiki_view_count()
+            if count > 0 {
+                focus_id = 0
+                i = 0
+                while i < count {
+                    vid = hibiki_view_id_at(i)
+                    if hibiki_view_fullscreen(vid) {
+                        focus_id = vid
+                        break
+                    }
+                    i = i + 1
+                }
+                if focus_id == 0 {
+                    focus_id = hibiki_view_id_at(0)
+                }
+                hibiki_focus_view(focus_id)
+            } else {
+                hibiki_clear_focus()
+            }
+        }
+        return true
+    }
+    if action == 11 {
+        n = arg
+        id = hibiki_focused_view()
+        if id != 0 and n != hibiki_view_workspace(id) {
+            prev_ws = hibiki_current_workspace()
+            hibiki_set_view_workspace(id, n)
+            retile()
+            if multi_output_ws_is_visible(n) and n != prev_ws {
+                hibiki_switch_workspace(n)
+                retile()
+                hibiki_switch_workspace(prev_ws)
+            }
+            count = hibiki_view_count()
+            if count > 0 {
+                hibiki_focus_view(hibiki_view_id_at(0))
+            } else {
+                hibiki_clear_focus()
+            }
+        }
+        return true
+    }
+    if action >= 12 and action <= 15 {
+        delta = move_delta(action)
+        count = hibiki_tile_count()
+        if delta != 0 and count > 0 {
+            id = hibiki_focused_view()
+            i = 0
+            found = -1
+            while i < count {
+                if hibiki_tile_id_at(i) == id {
+                    found = i
+                    break
+                }
+                i = i + 1
+            }
+            if found >= 0 {
+                j = focus_move_index(found, count, delta)
+                hibiki_focus_view(hibiki_tile_id_at(j))
+            }
+        }
+        return true
+    }
+    if action >= 16 and action <= 19 {
+        delta = move_delta(action)
+        count = hibiki_tile_count()
+        if delta != 0 and count > 1 {
+            id = hibiki_focused_view()
+            i = 0
+            found = -1
+            while i < count {
+                if hibiki_tile_id_at(i) == id {
+                    found = i
+                    break
+                }
+                i = i + 1
+            }
+            if found >= 0 {
+                j = swap_move_index(found, count, delta)
+                if j != -1 {
+                    if delta > 0 {
+                        hibiki_view_move_before(hibiki_tile_id_at(j), id)
+                    } else {
+                        hibiki_view_move_after(hibiki_tile_id_at(j), id)
+                    }
+                    retile()
+                }
+            }
+        }
+        return true
+    }
+    if action == 20 {
+        id = hibiki_focused_view()
+        if id != 0 {
+            if arg == 1 {
+                hibiki_set_fullscreen(id, true)
+            } else if arg == 2 {
+                hibiki_set_fullscreen(id, false)
+            } else {
+                hibiki_set_fullscreen(id, not hibiki_view_fullscreen(id))
+            }
+            retile()
+        }
+        return true
+    }
+    if action == 21 {
+        id = hibiki_focused_view()
+        if id != 0 {
+            if arg == 1 {
+                hibiki_set_floating(id, true)
+            } else if arg == 2 {
+                hibiki_set_floating(id, false)
+            } else {
+                hibiki_set_floating(id, not hibiki_view_floating(id))
+            }
+            retile()
+        }
+        return true
+    }
+    if action == 32 {
+        id = hibiki_focused_view()
+        if id != 0 {
+            hibiki_set_floating(id, true)
+            retile()
+            ux = hibiki_usable_x()
+            uy = hibiki_usable_y()
+            uw = hibiki_usable_width()
+            uh = hibiki_usable_height()
+            half = uw / 2
+            if arg == 0 {
+                hibiki_set_geometry(id, ux, uy, half, uh)
+            } else {
+                hibiki_set_geometry(id, ux + half, uy, uw - half, uh)
+            }
+        }
+        return true
+    }
+    if action == 26 {
+        ws = hibiki_current_workspace()
+        if arg == 0 {
+            ws_layout_bits = layout_set_tabbed(ws_layout_bits, ws)
+        } else if arg == 1 {
+            ws_layout_bits = layout_set_default(ws_layout_bits, ws)
+        } else if arg == 2 {
+            ws_layout_bits = layout_toggle(ws_layout_bits, ws)
+        }
+        retile()
+        return true
+    }
+    if action == 27 {
+        id = hibiki_focused_view()
+        if id != 0 {
+            hibiki_move_to_scratchpad(id)
+            retile()
+            count = hibiki_view_count()
+            if count > 0 {
+                hibiki_focus_view(hibiki_view_id_at(0))
+            } else {
+                hibiki_clear_focus()
+            }
+        }
+        return true
+    }
+    if action == 28 {
+        if hibiki_scratch_view() != 0 {
+            shown = hibiki_show_scratchpad()
+            if shown {
+                hibiki_focus_view(hibiki_scratch_view())
+            } else if hibiki_focused_view() == hibiki_scratch_view() {
+                count = hibiki_view_count()
+                if count > 0 {
+                    hibiki_focus_view(hibiki_view_id_at(0))
+                } else {
+                    hibiki_clear_focus()
+                }
+            }
+        }
+        return true
+    }
+    if action == 29 {
+        if arg == 1 {
+            wm_set_resize_mode(true)
+        } else if arg == 0 {
+            wm_set_resize_mode(false)
+        }
+        return true
+    }
+    if action == 30 {
+        reload_config()
+        return true
+    }
+    return false
+}
+
+// 設定バインド 1 行を実行する。パース時に検証済みなので常に true。
+run_bind_line(line: str) bool {
+    fields = split(line, "\t")
+    action = to_int(fields[0])
+    arg = to_int(fields[1])
+    if action == 31 {
+        multi_output_sync_ws_at_cursor()
+        hibiki_spawn(fields[2])
+        return true
+    }
+    return perform_wm_action(action, arg)
+}
+
+// 起動時に決めた config_path だけを読み直す（探索順はやり直さない）。
+// exec は再実行しないので config_execs は更新しない。
+reload_config() {
+    if config_path == "" or not file_exists(config_path) {
+        config_binds = ""
+        return
+    }
+    cfg = config_load(config_path)
+    config_binds = cfg.binds
+    multi_output_apply_all()
+}
+
+// 起動時の設定読み込み。不在なら何もしない（既定キーのまま）。
+load_config_from(path: str) {
+    if path == "" or not file_exists(path) {
+        return
+    }
+    cfg = config_load(path)
+    config_binds = cfg.binds
+    config_execs = cfg.execs
+    config_path = path
+    multi_output_apply_all()
+}
+
+main() {
+    a = args()
+    startup_command = ""
+    config_arg = ""
+    i = 1
+    while i < len(a) {
+        if a[i] == "-s" and i + 1 < len(a) {
+            startup_command = a[i + 1]
+            i = i + 1
+        }
+        if a[i] == "-c" and i + 1 < len(a) {
+            config_arg = path_expand_home(a[i + 1])
+            i = i + 1
+        }
+        i = i + 1
+    }
+
+    socket = hibiki_init()
+    if socket == "" {
+        eprint("hibiki: failed to initialize Wayland compositor")
+        exit(1)
+    }
+    print("WAYLAND_DISPLAY=" + socket)
+    c_fflush(null)
+    ctl = hibiki_ctl_path()
+    if ctl != "" {
+        print("HIBIKI_CTL=" + ctl)
+        c_fflush(null)
+    }
+    sw = hibiki_ipc_path()
+    if sw != "" {
+        print("HIBIKI_SOCK=" + sw)
+        c_fflush(null)
+    }
+    xd = hibiki_xwayland_display()
+    if xd != "" {
+        print("XWAYLAND_DISPLAY=" + xd)
+        c_fflush(null)
+    }
+
+    hibiki_set_callbacks(fn_ptr(on_toplevel_map), fn_ptr(on_toplevel_unmap), fn_ptr(on_key))
+
+    // 設定パスの探索順: -c → HIBIKI_CONFIG → ~/.config/hibiki/config。
+    // 不在・空文字列の候補は file_exists が偽として次へ進む。
+    chosen = ""
+    if config_arg != "" and file_exists(config_arg) {
+        chosen = config_arg
+    }
+    if chosen == "" {
+        from_env = path_expand_home(env("HIBIKI_CONFIG"))
+        if from_env != "" and file_exists(from_env) {
+            chosen = from_env
+        }
+    }
+    if chosen == "" {
+        home = env("HOME")
+        if home != "" {
+            default_path = home + "/.config/hibiki/config"
+            if file_exists(default_path) {
+                chosen = default_path
+            }
+        }
+    }
+    load_config_from(chosen)
+
+    if startup_command != "" {
+        hibiki_spawn(startup_command)
+    }
+    if config_execs != "" {
+        for cmd in split(config_execs, "\n") {
+            if cmd != "" {
+                hibiki_spawn(cmd)
+            }
+        }
+    }
+
+    hibiki_run()
+    hibiki_destroy()
+}
