@@ -1187,6 +1187,48 @@ fn m18_sway_ipc_waybar_workspaces_and_tree() {
     let tree_json = compact(&tree_out.stdout);
     assert!(tree_json.contains("\"app_id\":\"org.wezfurlong.wezterm\""), "{}", tree_json);
     assert!(tree_json.contains("\"name\":\"Work\""), "{}", tree_json);
+    // 各出力が独立した output ノードとして current_workspace を持つこと
+    assert!(tree_json.contains("\"name\":\"HEADLESS-1\",\"current_workspace\":\"1\""), "{}", tree_json);
+    assert!(tree_json.contains("\"name\":\"HEADLESS-2\",\"current_workspace\":\"2\""), "{}", tree_json);
+    assert!(tree_json.contains("\"name\":\"HEADLESS-3\",\"current_workspace\":\"3\""), "{}", tree_json);
+    // ウィンドウにフォーカスがある ws 1 自身の focused は false であること（Waybar sway/window 互換）
+    assert!(
+        tree_json.contains("\"num\":1,\"name\":\"1\",\"output\":\"HEADLESS-1\",\"layout\":\"splith\",\"focused\":false"),
+        "{}",
+        tree_json
+    );
+
+    // 2b) 本物の waybar (-l trace) が sway/window (all-outputs: false) で
+    //     HEADLESS-1 上の "Work" をフォーカス中ウィンドウとして認識すること
+    let wb_cfg_focus = rt.path().join("waybar_focus.json");
+    fs::write(
+        &wb_cfg_focus,
+        r#"{"output":"HEADLESS-1","modules-center":["sway/window"],"sway/window":{"format":"{title}","all-outputs":false}}"#,
+    )
+    .unwrap();
+    let mut bar_focus = Command::new("waybar")
+        .args(["-l", "trace", "-c", wb_cfg_focus.to_str().unwrap()])
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("SWAYSOCK", &swaysock)
+        .env("I3SOCK", &swaysock)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn waybar focus");
+    thread::sleep(Duration::from_millis(800));
+    let _ = bar_focus.kill();
+    let bar_focus_out = bar_focus.wait_with_output().expect("wait waybar focus");
+    let bar_focus_log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&bar_focus_out.stdout),
+        String::from_utf8_lossy(&bar_focus_out.stderr)
+    );
+    assert!(
+        bar_focus_log.contains("node (focused) found Work"),
+        "waybar sway/window did not detect focused window:\n{}",
+        bar_focus_log
+    );
 
     // 3) swaymsg workspace number 2 で ws 2 に切り替わること
     let sw_out = Command::new("swaymsg")
@@ -1204,6 +1246,17 @@ fn m18_sway_ipc_waybar_workspaces_and_tree() {
         ws_json2.contains("\"num\":2,\"name\":\"2\",\"visible\":true,\"focused\":true"),
         "{}",
         ws_json2
+    );
+    // 空の ws 2 に切り替えたときは GET_TREE 上で ws 2 自身の focused が true になること
+    let tree_ws2 = Command::new("swaymsg")
+        .args(["-r", "-s", swaysock.to_str().unwrap(), "-t", "get_tree"])
+        .output()
+        .expect("swaymsg get_tree ws2");
+    let tree_ws2_json = compact(&tree_ws2.stdout);
+    assert!(
+        tree_ws2_json.contains("\"num\":2,\"name\":\"2\",\"output\":\"HEADLESS-2\",\"layout\":\"splith\",\"focused\":true"),
+        "{}",
+        tree_ws2_json
     );
 
     // 4) ws 1 に戻してスクラッチパッドへ退避すると __i3_scratch.floating_nodes に載ること

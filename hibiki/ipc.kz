@@ -186,10 +186,14 @@ hibiki_ipc_ws_node_json(ws: int, oname: str) str {
     fnodes = "["
     tfirst = true
     ffirst = true
+    has_focused_child = false
     if views_head != null {
         view = list_next(views_head)
         while view != views_head {
             if view_mapped(view) and view_ws_of(view) == ws and view_scratch_of(view) != 1 {
+                if view_id_of(view) == focused_view {
+                    has_focused_child = true
+                }
                 vj = hibiki_ipc_view_json(view)
                 if view_floating_of(view) {
                     if not ffirst {
@@ -210,9 +214,60 @@ hibiki_ipc_ws_node_json(ws: int, oname: str) str {
     }
     tnodes = tnodes + "]"
     fnodes = fnodes + "]"
+    ws_focused = ws == current_ws and not has_focused_child
+    wlayout = "splith"
+    if layout_is_tabbed(ws_layout_bits, ws) {
+        wlayout = "tabbed"
+    }
     res = "{\"id\":" + to_str(1000 + ws) + ",\"type\":\"workspace\",\"num\":" + to_str(ws) + ",\"name\":\"" + to_str(ws) + "\""
-    res = res + ",\"output\":\"" + json_escape(oname) + "\",\"focused\":" + json_bool(ws == current_ws) + ",\"urgent\":false"
+    res = res + ",\"output\":\"" + json_escape(oname) + "\",\"layout\":\"" + wlayout + "\",\"focused\":" + json_bool(ws_focused) + ",\"urgent\":false"
     res = res + ",\"nodes\":" + tnodes + ",\"floating_nodes\":" + fnodes + "}"
+    return res
+}
+
+hibiki_ipc_output_ptr_for_ws(ws: int) ptr {
+    if outputs_head != null {
+        rec = list_next(outputs_head)
+        while rec != outputs_head {
+            if load_i32(ptr_add(rec, output_off(7))) == ws {
+                return load_ptr(ptr_add(rec, output_off(0)))
+            }
+            rec = list_next(rec)
+        }
+        return multi_output_for_ws(ws)
+    }
+    return null
+}
+
+hibiki_ipc_output_node_json(out_id: int, wlr_out: ptr, oname: str, cur_ws: int) str {
+    ws_nodes = "["
+    wfirst = true
+    ws = 1
+    while ws <= 10 {
+        belongs = false
+        if wlr_out != null {
+            belongs = hibiki_ipc_output_ptr_for_ws(ws) == wlr_out
+        } else {
+            belongs = hibiki_ipc_output_name_for_ws(ws) == oname
+        }
+        if belongs {
+            if multi_output_ws_is_visible(ws) or ws == current_ws or ws == cur_ws or hibiki_ipc_ws_has_views(ws) {
+                if not wfirst {
+                    ws_nodes = ws_nodes + ","
+                }
+                wfirst = false
+                ws_nodes = ws_nodes + hibiki_ipc_ws_node_json(ws, oname)
+            }
+        }
+        ws = ws + 1
+    }
+    ws_nodes = ws_nodes + "]"
+    cur_ws_str = ""
+    if cur_ws > 0 {
+        cur_ws_str = to_str(cur_ws)
+    }
+    res = "{\"id\":" + to_str(out_id) + ",\"type\":\"output\",\"name\":\"" + json_escape(oname) + "\""
+    res = res + ",\"current_workspace\":\"" + cur_ws_str + "\",\"nodes\":" + ws_nodes + ",\"floating_nodes\":[]}"
     return res
 }
 
@@ -236,23 +291,27 @@ hibiki_ipc_tree_json() str {
     scratch_ws = "{\"id\":999,\"type\":\"workspace\",\"name\":\"__i3_scratch\",\"nodes\":[],\"floating_nodes\":" + sfnodes + "}"
     i3_out = "{\"id\":998,\"type\":\"output\",\"name\":\"__i3\",\"nodes\":[" + scratch_ws + "],\"floating_nodes\":[]}"
 
-    ws_nodes = "["
-    wfirst = true
-    ws = 1
-    while ws <= 10 {
-        if multi_output_ws_is_visible(ws) or ws == current_ws or hibiki_ipc_ws_has_views(ws) {
-            if not wfirst {
-                ws_nodes = ws_nodes + ","
+    out_nodes = i3_out
+    out_idx = 0
+    if outputs_head != null {
+        rec = list_next(outputs_head)
+        while rec != outputs_head {
+            wlr_out = load_ptr(ptr_add(rec, output_off(0)))
+            oname = multi_output_name(wlr_out)
+            if oname == "" {
+                oname = "HEADLESS-" + to_str(out_idx + 1)
             }
-            wfirst = false
-            ws_nodes = ws_nodes + hibiki_ipc_ws_node_json(ws, hibiki_ipc_output_name_for_ws(ws))
+            ows = load_i32(ptr_add(rec, output_off(7)))
+            out_nodes = out_nodes + "," + hibiki_ipc_output_node_json(900 + out_idx, wlr_out, oname, ows)
+            out_idx = out_idx + 1
+            rec = list_next(rec)
         }
-        ws = ws + 1
     }
-    ws_nodes = ws_nodes + "]"
-    main_out = "{\"id\":997,\"type\":\"output\",\"name\":\"" + json_escape(hibiki_ipc_output_name_for_ws(current_ws)) + "\",\"nodes\":" + ws_nodes + ",\"floating_nodes\":[]}"
+    if out_idx == 0 {
+        out_nodes = out_nodes + "," + hibiki_ipc_output_node_json(997, null, hibiki_ipc_output_name_for_ws(current_ws), current_ws)
+    }
 
-    return "{\"id\":1,\"type\":\"root\",\"name\":\"root\",\"nodes\":[" + i3_out + "," + main_out + "],\"floating_nodes\":[]}"
+    return "{\"id\":1,\"type\":\"root\",\"name\":\"root\",\"nodes\":[" + out_nodes + "],\"floating_nodes\":[]}"
 }
 
 hibiki_ipc_mode_json() str {
