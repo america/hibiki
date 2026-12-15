@@ -225,6 +225,7 @@ server_input_method_manager: ptr = null
 server_xwayland: ptr = null
 xwayland_display: str = ""
 views_tree: ptr = null
+fullscreen_tree: ptr = null
 
 text_inputs_head: ptr = null
 ti_focused: ptr = null
@@ -1111,7 +1112,11 @@ xwayland_associate_handler(li: ptr, data: ptr) {
     if surface == null {
         return
     }
-    scene_surface = wlr_scene_surface_create(views_tree, surface)
+    parent_tree = views_tree
+    if view_fullscreen_of(view) and fullscreen_tree != null {
+        parent_tree = fullscreen_tree
+    }
+    scene_surface = wlr_scene_surface_create(parent_tree, surface)
     if scene_surface == null {
         return
     }
@@ -2362,6 +2367,7 @@ hibiki_set_fullscreen(view_id: int, on: bool) {
     if view == null {
         return
     }
+    node = scene_node_of(view)
     if view_type_of(view) != 0 {
         xsurface = toplevel_of(view)
         wlr_xwayland_surface_set_fullscreen(xsurface, on)
@@ -2371,9 +2377,18 @@ hibiki_set_fullscreen(view_id: int, on: bool) {
             store_i32(ptr_add(view, view_off(18)), load_i32(ptr_add(view, view_off(7))))
             store_i32(ptr_add(view, view_off(19)), load_i32(ptr_add(view, view_off(8))))
             store_u8(ptr_add(view, view_off(15)), 1)
+            if node != null {
+                if fullscreen_tree != null {
+                    wlr_scene_node_reparent(node, fullscreen_tree)
+                }
+                wlr_scene_node_raise_to_top(node)
+            }
             hibiki_set_geometry(view_id, output_x(), output_y(), output_width(), output_height())
         } else {
             store_u8(ptr_add(view, view_off(15)), 0)
+            if node != null and views_tree != null {
+                wlr_scene_node_reparent(node, views_tree)
+            }
             hibiki_set_geometry(view_id,
                 load_i32(ptr_add(view, view_off(16))),
                 load_i32(ptr_add(view, view_off(17))),
@@ -2388,10 +2403,18 @@ hibiki_set_fullscreen(view_id: int, on: bool) {
         store_i32(ptr_add(view, view_off(18)), load_i32(ptr_add(view, view_off(7))))
         store_i32(ptr_add(view, view_off(19)), load_i32(ptr_add(view, view_off(8))))
         store_u8(ptr_add(view, view_off(15)), 1)
-        wlr_scene_node_raise_to_top(scene_node_of(view))
+        if node != null {
+            if fullscreen_tree != null {
+                wlr_scene_node_reparent(node, fullscreen_tree)
+            }
+            wlr_scene_node_raise_to_top(node)
+        }
         hibiki_set_geometry(view_id, output_x(), output_y(), output_width(), output_height())
     } else {
         store_u8(ptr_add(view, view_off(15)), 0)
+        if node != null and views_tree != null {
+            wlr_scene_node_reparent(node, views_tree)
+        }
         hibiki_set_geometry(view_id,
             load_i32(ptr_add(view, view_off(16))),
             load_i32(ptr_add(view, view_off(17))),

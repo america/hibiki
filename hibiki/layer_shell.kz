@@ -120,6 +120,7 @@ layer_shell_init(scene_root: ptr) {
     layer_tree_bottom = wlr_scene_tree_create(scene_root)
     views_tree = wlr_scene_tree_create(scene_root)
     layer_tree_top = wlr_scene_tree_create(scene_root)
+    fullscreen_tree = wlr_scene_tree_create(scene_root)
     layer_tree_overlay = wlr_scene_tree_create(scene_root)
 }
 

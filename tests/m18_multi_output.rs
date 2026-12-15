@@ -1572,3 +1572,80 @@ fn m18_drag_release_in_outer_gap_sends_frame_before_leave() {
     send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
     assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
 }
+
+#[test]
+fn m18_fullscreen_above_top_layer_bar() {
+    let rt = TempDir::new("fs_above_bar");
+    let ctl = build_ctl_client(rt.path());
+    let client_bin = build_wl_pointer_client(rt.path());
+    let bar_bin = build_layer_bar_client(rt.path());
+
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), "", &[]);
+
+    // 3 出力に layer=top のバー (height=42) を張る
+    let mut bar = Command::new(&bar_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bar");
+    let bar_rx = spawn_line_reader(bar.stdout.take().unwrap());
+    let mut seen = [false; 3];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !seen.iter().all(|&b| b) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for all 3 bars: {:?}", seen);
+        let line = wait_for_line(&bar_rx, rem, |l| l.starts_with("bar "));
+        let idx: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        seen[idx] = true;
+    }
+
+    // ws1 にクライアントを配置
+    let mut c = Command::new(&client_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("TEST_PTR_EVENTS", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c_rx = spawn_line_reader(c.stdout.take().unwrap());
+    let id = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| l.starts_with("hibiki: map ")));
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l == "configured 1920 1038");
+
+    // Mod4+f (64, 'f'=102) でフルスクリーン化 -> layer_tree_top のバーより前面に出ること
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 102", "hibiki: ctl key");
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l == "configured 1920 1080");
+    let info_fs = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info_fs, id),
+        format!("hibiki: view {} ws 1 float 0 fullscreen 1 geom 0 0 1920 1080", id)
+    );
+
+    // バー領域 (500, 10) にポインタを動かしてもフルスクリーンウィンドウが前面にあるため pointer-enter が届く
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 500 10", "hibiki: ctl pointer-move");
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l == "pointer-enter 500 10");
+
+    // Mod4+f でフルスクリーン解除 -> views_tree に戻りバーの下に下がること
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 102", "hibiki: ctl key");
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l == "configured 1920 1038");
+    let info_norm = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info_norm, id),
+        format!("hibiki: view {} ws 1 float 0 fullscreen 0 geom 0 42 1920 1038", id)
+    );
+
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 500 500", "hibiki: ctl pointer-move");
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| {
+        l == "pointer-motion 500 458" || l.starts_with("pointer-enter ")
+    });
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 500 10", "hibiki: ctl pointer-move");
+    wait_for_line(&c_rx, Duration::from_secs(5), |l| l == "pointer-leave");
+
+    for mut ch in [c, bar] {
+        let _ = ch.kill();
+        let _ = wait_with_timeout(&mut ch, Duration::from_secs(5));
+    }
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
