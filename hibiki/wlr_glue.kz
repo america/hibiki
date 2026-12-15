@@ -530,6 +530,33 @@ seat_enter_surface(surface: ptr) {
     }
 }
 
+keep_floating_above_tiled() {
+    if views_head == null {
+        return
+    }
+    v = list_next(views_head)
+    while v != views_head {
+        if view_mapped(v) and view_floating_of(v) and not view_fullscreen_of(v) and view_scratch_of(v) != 1 and multi_output_ws_is_visible(view_ws_of(v)) {
+            vnode = scene_node_of(v)
+            if vnode != null {
+                wlr_scene_node_raise_to_top(vnode)
+                fx_update_view_shadow(v)
+            }
+        }
+        v = list_next(v)
+    }
+    v = list_next(views_head)
+    while v != views_head {
+        if view_mapped(v) and view_fullscreen_of(v) and view_scratch_of(v) != 1 and multi_output_ws_is_visible(view_ws_of(v)) {
+            vnode = scene_node_of(v)
+            if vnode != null {
+                wlr_scene_node_raise_to_top(vnode)
+            }
+        }
+        v = list_next(v)
+    }
+}
+
 focus_view(view_id: int) {
     target = find_view(view_id)
     if target == null {
@@ -591,6 +618,10 @@ focus_view(view_id: int) {
     node = scene_node_of(target)
     if node != null {
         wlr_scene_node_raise_to_top(node)
+        fx_update_view_shadow(target)
+        if not view_floating_of(target) and not view_fullscreen_of(target) {
+            keep_floating_above_tiled()
+        }
     }
 
     surface = view_surface(target)

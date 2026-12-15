@@ -155,8 +155,12 @@ layer_new_surface_handler(li: ptr, data: ptr) {
         return
     }
     if load_ptr(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "output"))) == null {
-        center = wlr_output_layout_get_center_output(server_output_layout)
-        store_ptr(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "output")), center)
+        multi_output_sync_ws_at_cursor()
+        target_out = hibiki_ipc_output_ptr_for_ws(current_ws)
+        if target_out == null {
+            target_out = wlr_output_layout_get_center_output(server_output_layout)
+        }
+        store_ptr(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "output")), target_out)
     }
     layer_type = load_i32(ptr_add(ls, c_offsetof("struct wlr_layer_surface_v1", "pending.layer")))
     scene_layer = wlr_scene_layer_surface_v1_create(layer_tree_for(layer_type), ls)
