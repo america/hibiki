@@ -1649,3 +1649,197 @@ fn m18_fullscreen_above_top_layer_bar() {
     send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
     assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
 }
+
+fn build_x11_fs_client(dir: &Path) -> PathBuf {
+    let src = dir.join("x11_fs_client.c");
+    let bin = dir.join("x11_fs_client");
+    fs::write(
+        &src,
+        r#"
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <unistd.h>
+
+static void send_fs(Display *dpy, Window win, long action) {
+    Atom wm_state = XInternAtom(dpy, "_NET_WM_STATE", False);
+    Atom wm_fs = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
+    XEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = ClientMessage;
+    ev.xclient.window = win;
+    ev.xclient.message_type = wm_state;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = action;
+    ev.xclient.data.l[1] = (long)wm_fs;
+    ev.xclient.data.l[2] = 0;
+    ev.xclient.data.l[3] = 1;
+    XSendEvent(dpy, DefaultRootWindow(dpy), False,
+               SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+    XFlush(dpy);
+}
+
+int main(void) {
+    Display *dpy = XOpenDisplay(NULL);
+    if (!dpy) { fprintf(stderr, "XOpenDisplay failed\n"); return 1; }
+    int screen = DefaultScreen(dpy);
+    Window win = XCreateSimpleWindow(
+        dpy, RootWindow(dpy, screen), 0, 0, 400, 300, 0,
+        BlackPixel(dpy, screen), WhitePixel(dpy, screen));
+    XSelectInput(dpy, win, StructureNotifyMask | ExposureMask);
+    XStoreName(dpy, win, "x11-fs-test");
+    XMapWindow(dpy, win);
+    XFlush(dpy);
+    printf("mapped\n");
+    fflush(stdout);
+
+    int xfd = ConnectionNumber(dpy);
+    char line[256];
+    int running = 1;
+    while (running) {
+        while (XPending(dpy)) {
+            XEvent ev;
+            XNextEvent(dpy, &ev);
+            if (ev.type == ConfigureNotify) {
+                printf("configured %d %d %d %d\n",
+                       ev.xconfigure.x, ev.xconfigure.y,
+                       ev.xconfigure.width, ev.xconfigure.height);
+                fflush(stdout);
+            }
+        }
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(xfd, &rfds);
+        FD_SET(0, &rfds);
+        int nfds = (xfd > 0 ? xfd : 0) + 1;
+        struct timeval tv = {0, 50000};
+        int r = select(nfds, &rfds, NULL, NULL, &tv);
+        if (r > 0 && FD_ISSET(0, &rfds)) {
+            if (!fgets(line, sizeof(line), stdin)) break;
+            int x, y, w, h, on;
+            if (sscanf(line, "resize %d %d %d %d", &x, &y, &w, &h) == 4) {
+                XMoveResizeWindow(dpy, win, x, y, (unsigned)w, (unsigned)h);
+                XFlush(dpy);
+            } else if (sscanf(line, "fs %d", &on) == 1) {
+                send_fs(dpy, win, on ? 1 : 0);
+            } else if (strncmp(line, "quit", 4) == 0) {
+                running = 0;
+            }
+        }
+    }
+    XCloseDisplay(dpy);
+    return 0;
+}
+"#,
+    )
+    .expect("write x11_fs_client.c");
+    let st = Command::new("cc")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .arg("-lX11")
+        .status()
+        .expect("cc x11_fs_client");
+    assert!(st.success(), "cc x11_fs_client failed");
+    bin
+}
+
+#[test]
+fn m18_xwayland_fullscreen_and_configure_clamp() {
+    let rt = TempDir::new("xwayland_fs");
+    let ctl = build_ctl_client(rt.path());
+    let wl_client = build_wl_pointer_client(rt.path());
+    let x11_client = build_x11_fs_client(rt.path());
+
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(
+        rt.path(),
+        "",
+        &[("HIBIKI_NO_XWAYLAND", "0")],
+    );
+    let xdisp = wait_for_line(&wm_rx, Duration::from_secs(10), |l| {
+        l.starts_with("XWAYLAND_DISPLAY=")
+    })
+    .trim_start_matches("XWAYLAND_DISPLAY=")
+    .trim()
+    .to_string();
+    assert!(xdisp.starts_with(':'), "unexpected XWAYLAND_DISPLAY: {}", xdisp);
+
+    // ws 2 (HEADLESS-2: x=1920, y=0, 1920x1080) へ切替 (Mod4+2: mods=64, keysym='2'=50)
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 64 50", "hibiki: ctl key");
+
+    // まず Wayland クライアントを 1 枚置いて ws 2 を 2 分割できる状態にする
+    let mut c1 = Command::new(&wl_client)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn wl client");
+    let _c1_id = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(5), |l| {
+        l.starts_with("hibiki: map ")
+    }));
+
+    // X11 クライアントを起動 -> ws 2 の右半分 (2880, 0, 960, 1080) にタイル配置される
+    let mut x11 = Command::new(&x11_client)
+        .env("DISPLAY", &xdisp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn x11 client");
+    let mut x11_in = x11.stdin.take().unwrap();
+    let x11_rx = spawn_line_reader(x11.stdout.take().unwrap());
+    let x_id = parse_map_id(&wait_for_line(&wm_rx, Duration::from_secs(10), |l| {
+        l.starts_with("hibiki: map ")
+    }));
+    wait_for_line(&x11_rx, Duration::from_secs(5), |l| {
+        l == "configured 2880 0 960 1080"
+    });
+
+    // タイル配置中に X11 側が 1920x1080 へリサイズ要求しても、タイル枠 (2880, 0, 960, 1080) でクランプされること
+    use std::io::Write;
+    writeln!(x11_in, "resize 2880 0 1920 1080").unwrap();
+    x11_in.flush().unwrap();
+    wait_for_line(&x11_rx, Duration::from_secs(5), |l| {
+        l == "configured 2880 0 960 1080"
+    });
+    let info_clamped = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info_clamped, x_id),
+        format!("hibiki: view {} ws 2 float 0 fullscreen 0 geom 2880 0 960 1080", x_id)
+    );
+
+    // _NET_WM_STATE_FULLSCREEN 要求 -> ws 2 のモニタ (1920, 0, 1920, 1080) にフルスクリーン配置されること
+    writeln!(x11_in, "fs 1").unwrap();
+    x11_in.flush().unwrap();
+    wait_for_line(&x11_rx, Duration::from_secs(5), |l| {
+        l == "configured 1920 0 1920 1080"
+    });
+    let info_fs = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info_fs, x_id),
+        format!("hibiki: view {} ws 2 float 0 fullscreen 1 geom 1920 0 1920 1080", x_id)
+    );
+
+    // フルスクリーン解除 -> 元のタイル枠 (2880, 0, 960, 1080) へ戻ること
+    writeln!(x11_in, "fs 0").unwrap();
+    x11_in.flush().unwrap();
+    wait_for_line(&x11_rx, Duration::from_secs(5), |l| {
+        l == "configured 2880 0 960 1080"
+    });
+    let info_restored = query_info(&ctl, &ctl_sock, &wm_rx);
+    assert_eq!(
+        find_view_line(&info_restored, x_id),
+        format!("hibiki: view {} ws 2 float 0 fullscreen 0 geom 2880 0 960 1080", x_id)
+    );
+
+    let _ = writeln!(x11_in, "quit");
+    let _ = x11_in.flush();
+    let _ = wait_with_timeout(&mut x11, Duration::from_secs(5));
+    let _ = c1.kill();
+    let _ = wait_with_timeout(&mut c1, Duration::from_secs(5));
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}

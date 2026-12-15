@@ -429,11 +429,11 @@ surface_of_toplevel(toplevel: ptr) ptr {
 
 // ---- 内部処理 ----
 
-output_x() int {
+output_x_for_ws(ws: int) int {
     if server_output_layout == null {
         return 0
     }
-    target = multi_output_for_ws(current_ws)
+    target = multi_output_for_ws(ws)
     box = c_calloc(1, c_sizeof("struct wlr_box"))
     wlr_output_layout_get_box(server_output_layout, target, box)
     x = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "x")))
@@ -441,11 +441,11 @@ output_x() int {
     return x
 }
 
-output_y() int {
+output_y_for_ws(ws: int) int {
     if server_output_layout == null {
         return 0
     }
-    target = multi_output_for_ws(current_ws)
+    target = multi_output_for_ws(ws)
     box = c_calloc(1, c_sizeof("struct wlr_box"))
     wlr_output_layout_get_box(server_output_layout, target, box)
     y = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "y")))
@@ -453,11 +453,11 @@ output_y() int {
     return y
 }
 
-output_width() int {
+output_width_for_ws(ws: int) int {
     if server_output_layout == null {
         return 0
     }
-    target = multi_output_for_ws(current_ws)
+    target = multi_output_for_ws(ws)
     box = c_calloc(1, c_sizeof("struct wlr_box"))
     wlr_output_layout_get_box(server_output_layout, target, box)
     w = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "width")))
@@ -468,11 +468,11 @@ output_width() int {
     return 0
 }
 
-output_height() int {
+output_height_for_ws(ws: int) int {
     if server_output_layout == null {
         return 0
     }
-    target = multi_output_for_ws(current_ws)
+    target = multi_output_for_ws(ws)
     box = c_calloc(1, c_sizeof("struct wlr_box"))
     wlr_output_layout_get_box(server_output_layout, target, box)
     h = load_i32(ptr_add(box, c_offsetof("struct wlr_box", "height")))
@@ -481,6 +481,22 @@ output_height() int {
         return h
     }
     return 0
+}
+
+output_x() int {
+    return output_x_for_ws(current_ws)
+}
+
+output_y() int {
+    return output_y_for_ws(current_ws)
+}
+
+output_width() int {
+    return output_width_for_ws(current_ws)
+}
+
+output_height() int {
+    return output_height_for_ws(current_ws)
 }
 
 find_view(view_id: int) ptr {
@@ -974,6 +990,8 @@ view_map_handler(li: ptr, data: ptr) {
         if load_u8(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "override_redirect"))) != 0 {
             store_i32(ptr_add(view, view_off(20)), 2)
             store_u8(ptr_add(view, view_off(14)), 1)
+        } else if load_u8(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "fullscreen"))) != 0 and not view_fullscreen_of(view) {
+            hibiki_set_fullscreen(view_id_of(view), true)
         }
     }
     if focused_view == 0 {
@@ -1038,7 +1056,7 @@ view_commit_handler(li: ptr, data: ptr) {
 
 new_toplevel_handler(li: ptr, data: ptr) {
     toplevel = data
-    view = c_calloc(1, view_off(27))
+    view = c_calloc(1, view_off(28))
     if view == null {
         return
     }
@@ -1151,6 +1169,16 @@ xwayland_dissociate_handler(li: ptr, data: ptr) {
 xwayland_request_configure_handler(li: ptr, data: ptr) {
     view = li_owner(li)
     xsurface = load_ptr(ptr_add(view, view_off(0)))
+    if view_mapped(view) and not view_floating_of(view) and view_type_of(view) == 1 {
+        vx = load_i32(ptr_add(view, view_off(5)))
+        vy = load_i32(ptr_add(view, view_off(6)))
+        vw = load_i32(ptr_add(view, view_off(7)))
+        vh = load_i32(ptr_add(view, view_off(8)))
+        if vw > 0 and vh > 0 {
+            wlr_xwayland_surface_configure(xsurface, vx, vy, vw, vh)
+            return
+        }
+    }
     event = data
     x = load_i16(ptr_add(event, c_offsetof("struct wlr_xwayland_surface_configure_event", "x")))
     y = load_i16(ptr_add(event, c_offsetof("struct wlr_xwayland_surface_configure_event", "y")))
@@ -1169,6 +1197,22 @@ xwayland_request_configure_handler(li: ptr, data: ptr) {
     wlr_xwayland_surface_configure(xsurface, x, y, w, h)
 }
 
+xwayland_request_fullscreen_handler(li: ptr, data: ptr) {
+    view = li_owner(li)
+    if view == null or view_type_of(view) != 1 {
+        return
+    }
+    xsurface = load_ptr(ptr_add(view, view_off(0)))
+    if xsurface == null {
+        return
+    }
+    req_fs = load_u8(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "fullscreen"))) != 0
+    hibiki_set_fullscreen(view_id_of(view), req_fs)
+    if view_mapped(view) and view_ws_of(view) == current_ws {
+        retile()
+    }
+}
+
 xwayland_map_request_handler(li: ptr, data: ptr) {
     view = li_owner(li)
     xsurface = load_ptr(ptr_add(view, view_off(0)))
@@ -1184,7 +1228,7 @@ new_xwayland_surface_handler(li: ptr, data: ptr) {
     if xsurface == null {
         return
     }
-    view = c_calloc(1, view_off(27))
+    view = c_calloc(1, view_off(28))
     if view == null {
         return
     }
@@ -1203,6 +1247,7 @@ new_xwayland_surface_handler(li: ptr, data: ptr) {
     store_ptr(ptr_add(view, view_off(23)), sig_add(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "events.dissociate")), fn_ptr(xwayland_dissociate_handler), view))
     store_ptr(ptr_add(view, view_off(24)), sig_add(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "events.request_configure")), fn_ptr(xwayland_request_configure_handler), view))
     store_ptr(ptr_add(view, view_off(25)), sig_add(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "events.map_request")), fn_ptr(xwayland_map_request_handler), view))
+    store_ptr(ptr_add(view, view_off(27)), sig_add(ptr_add(xsurface, c_offsetof("struct wlr_xwayland_surface", "events.request_fullscreen")), fn_ptr(xwayland_request_fullscreen_handler), view))
     wl_list_insert(load_ptr(ptr_add(views_head, c_offsetof("struct wl_list", "prev"))), view)
 }
 
@@ -1220,6 +1265,7 @@ xwayland_destroy_handler(li: ptr, data: ptr) {
     li_remove(load_ptr(ptr_add(view, view_off(23))))
     li_remove(load_ptr(ptr_add(view, view_off(24))))
     li_remove(load_ptr(ptr_add(view, view_off(25))))
+    li_remove(load_ptr(ptr_add(view, view_off(27))))
     li_remove(li)
     wl_list_remove(view)
     c_free(view)
@@ -2383,7 +2429,7 @@ hibiki_set_fullscreen(view_id: int, on: bool) {
                 }
                 wlr_scene_node_raise_to_top(node)
             }
-            hibiki_set_geometry(view_id, output_x(), output_y(), output_width(), output_height())
+            hibiki_set_geometry(view_id, output_x_for_ws(view_ws_of(view)), output_y_for_ws(view_ws_of(view)), output_width_for_ws(view_ws_of(view)), output_height_for_ws(view_ws_of(view)))
         } else {
             store_u8(ptr_add(view, view_off(15)), 0)
             if node != null and views_tree != null {
@@ -2409,7 +2455,7 @@ hibiki_set_fullscreen(view_id: int, on: bool) {
             }
             wlr_scene_node_raise_to_top(node)
         }
-        hibiki_set_geometry(view_id, output_x(), output_y(), output_width(), output_height())
+        hibiki_set_geometry(view_id, output_x_for_ws(view_ws_of(view)), output_y_for_ws(view_ws_of(view)), output_width_for_ws(view_ws_of(view)), output_height_for_ws(view_ws_of(view)))
     } else {
         store_u8(ptr_add(view, view_off(15)), 0)
         if node != null and views_tree != null {
