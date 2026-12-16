@@ -726,6 +726,9 @@ int main(void) {
             ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
         zwlr_layer_surface_v1_set_exclusive_zone(ls, 42);
         ctx->ls = ls;
+        // popup のテストでは、実機の Waybar と同じ余白（上 6・左右 8）を付ける。
+        // bar が出力の原点にあると、popup を原点基準で置いても位置が合ってしまうため。
+        if (popup_mode) zwlr_layer_surface_v1_set_margin(ls, 6, 8, 0, 8);
         if (ctx_count < 8) ctxs[ctx_count++] = ctx;
         zwlr_layer_surface_v1_add_listener(ls, &ls_l, ctx);
         wl_surface_commit(ctx->surface);
@@ -893,8 +896,9 @@ fn m18_three_monitor_output_config_and_per_output_layer_bar() {
 // T-11a: レイヤーシェルを親にした popup（Waybar のツールチップ）が、各モニタの bar を基準に表示される。
 // 3 本の bar それぞれが get_popup で popup を出す。positioner は anchor_rect (200,0,40,42)・
 // anchor bottom・gravity bottom・size 120x80 なので、bar 内の位置は (160, 42) になる。
-// bar は各モニタの左上 (0,0)・(1920,0)・(3840,0) にあり、popup の内側 (50,30) は
-// グローバル座標 (k*1920 + 160 + 50, 42 + 30) = (k*1920 + 210, 72) に当たる。
+// bar は実機の Waybar と同じ余白（上 6・左右 8）を付けて各モニタに置くので、bar の左上は
+// (k*1920 + 8, 6)。popup の内側 (50,30) は、グローバル座標
+// (k*1920 + 8 + 160 + 50, 6 + 42 + 30) = (k*1920 + 218, 78) に当たる。
 #[test]
 fn m18_layer_shell_popup_follows_bar_on_each_monitor() {
     let rt = TempDir::new("layer_popup");
@@ -946,11 +950,13 @@ fn m18_layer_shell_popup_follows_bar_on_each_monitor() {
     println!("段階2: bar クライアントが wl_pointer を取得した");
 
     // 各モニタの popup の内側 (50,30) へ動かすと、その popup に pointer-enter が届くこと。
-    // popup を bar のモニタではなく出力座標の原点を基準に置くと、2 枚目・3 枚目では届かない。
+    // popup を bar の位置ではなく出力座標の原点を基準に置くと、bar の余白分だけずれるので、
+    // 1 枚目でも届かない（2 枚目・3 枚目はさらに大きくずれる）。
     let mut entered = Vec::new();
     for k in 0..3 {
-        let x = k * 1920 + 210;
-        send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, &format!("pointer-move {} 72", x), "hibiki: ctl pointer-move");
+        let x = k * 1920 + 8 + 160 + 50;
+        let y = 6 + 42 + 30;
+        send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, &format!("pointer-move {} {}", x, y), "hibiki: ctl pointer-move");
         let line = wait_for_line(&bar_rx, Duration::from_secs(5), |l| {
             l.starts_with("popup ") && l.ends_with(" pointer-enter 50 30")
         });
@@ -970,7 +976,7 @@ fn m18_layer_shell_popup_follows_bar_on_each_monitor() {
     assert!(sig.success());
     wait_for_line(&bar_rx, Duration::from_secs(5), |l| l == "popups destroyed");
     println!("段階4: popup を破棄した");
-    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2130 72", "hibiki: ctl pointer-move");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2138 78", "hibiki: ctl pointer-move");
 
     // bar ごと切断しても、コンポジタが終了コード 0 で終わること
     let _ = bar.kill();
