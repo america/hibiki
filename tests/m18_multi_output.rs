@@ -560,6 +560,12 @@ static void pxs_cfg(void *d, struct xdg_surface *xs, uint32_t ser) {
     xdg_surface_ack_configure(xs, ser);
     if (!ctx->pmapped) {
         ctx->pmapped = 1;
+        // GTK と同じ順序: ack_configure のあと、window geometry と入力領域を設定してから attach・commit
+        xdg_surface_set_window_geometry(xs, 45, 45, 120, 80);
+        struct wl_region *rg = wl_compositor_create_region(compositor);
+        wl_region_add(rg, 45, 45, 120, 80);
+        wl_surface_set_input_region(ctx->psurf, rg);
+        wl_region_destroy(rg);
         wl_surface_attach(ctx->psurf, ctx->pbuf, 0, 0);
         wl_surface_commit(ctx->psurf);
         // コンポジタがこのコミットまでを処理し終えたら "mapped" を出す
@@ -588,11 +594,14 @@ static const struct xdg_popup_listener pop_l = { .configure = pop_cfg, .popup_do
 // 親 bar の左上を原点に、anchor_rect (200,0,40,42) の下端中央（220,42）の下へ 120x80 を置く。
 // 期待する popup の位置は bar 内で (160, 42)、大きさは 120x80。
 static void make_popup(struct bar_ctx *ctx) {
-    int w = 120, h = 80, stride = w * 4, size = stride * h;
+    // 実機の GTK のツールチップと同じく、影のための余白 45px を四方に持つバッファにする。
+    // window geometry と入力領域は本体 (45,45,120,80) だけ（pxs_cfg で設定する）。
+    int w = 120, h = 80, sm = 45;
+    int bw = w + 2 * sm, bh = h + 2 * sm, stride = bw * 4, size = stride * bh;
     int fd = memfd_create("popup-buf", 0);
     if (fd < 0 || ftruncate(fd, size) != 0) exit(4);
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
-    ctx->pbuf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
+    ctx->pbuf = wl_shm_pool_create_buffer(pool, 0, bw, bh, stride, WL_SHM_FORMAT_XRGB8888);
     wl_shm_pool_destroy(pool);
     close(fd);
 
@@ -897,8 +906,9 @@ fn m18_three_monitor_output_config_and_per_output_layer_bar() {
 // 3 本の bar それぞれが get_popup で popup を出す。positioner は anchor_rect (200,0,40,42)・
 // anchor bottom・gravity bottom・size 120x80 なので、bar 内の位置は (160, 42) になる。
 // bar は実機の Waybar と同じ余白（上 6・左右 8）を付けて各モニタに置くので、bar の左上は
-// (k*1920 + 8, 6)。popup の内側 (50,30) は、グローバル座標
+// (k*1920 + 8, 6)。popup の本体の内側 (50,30) は、グローバル座標
 // (k*1920 + 8 + 160 + 50, 6 + 42 + 30) = (k*1920 + 218, 78) に当たる。
+// popup は実機の GTK と同じく影の余白 45px を持つので、popup サーフェス内座標では (95, 75)。
 #[test]
 fn m18_layer_shell_popup_follows_bar_on_each_monitor() {
     let rt = TempDir::new("layer_popup");
@@ -958,7 +968,7 @@ fn m18_layer_shell_popup_follows_bar_on_each_monitor() {
         let y = 6 + 42 + 30;
         send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, &format!("pointer-move {} {}", x, y), "hibiki: ctl pointer-move");
         let line = wait_for_line(&bar_rx, Duration::from_secs(5), |l| {
-            l.starts_with("popup ") && l.ends_with(" pointer-enter 50 30")
+            l.starts_with("popup ") && l.ends_with(" pointer-enter 95 75")
         });
         let idx: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
         println!("段階3: モニタ {} (x={}) の popup 内で、popup {} に pointer-enter が届いた", k, x, idx);
