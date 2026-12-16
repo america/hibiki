@@ -501,6 +501,8 @@ fn build_layer_bar_client(dir: &Path) -> PathBuf {
 #include <sys/mman.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <errno.h>
+#include <poll.h>
 #include "xdg-shell-client-protocol.h"
 #include "wlr-layer-shell-client.h"
 
@@ -517,7 +519,145 @@ struct bar_ctx {
     struct wl_surface *surface;
     struct wl_buffer *buffer;
     int configured;
+    struct zwlr_layer_surface_v1 *ls;
+    struct wl_surface *psurf;
+    struct xdg_surface *pxs;
+    struct xdg_popup *popup;
+    struct wl_buffer *pbuf;
+    int pmapped;
 };
+
+// TEST_BAR_POPUP が設定されているときだけ、各 bar に popup を 1 つずつ出す。
+// 手順は Waybar（gtk-layer-shell）のツールチップと同じ:
+// xdg_surface.get_popup（親なし）→ zwlr_layer_surface_v1.get_popup → 初回コミット。
+static int popup_mode = 0;
+static int popups_destroyed = 0;
+static struct wl_display *g_dpy = NULL;
+static struct xdg_wm_base *wm_base = NULL;
+static struct wl_seat *seat = NULL;
+static struct wl_pointer *pointer = NULL;
+static struct bar_ctx *ctxs[8];
+static int ctx_count = 0;
+static volatile sig_atomic_t destroy_req = 0;
+static void on_usr1(int s) { (void)s; destroy_req = 1; }
+
+static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t s) { (void)d; xdg_wm_base_pong(b, s); }
+static const struct xdg_wm_base_listener wm_l = { .ping = wm_ping };
+
+static void sync_done(void *d, struct wl_callback *cb, uint32_t t) {
+    struct bar_ctx *ctx = d;
+    (void)t;
+    wl_callback_destroy(cb);
+    printf("popup %d mapped\n", ctx->idx);
+    fflush(stdout);
+}
+static const struct wl_callback_listener sync_l = { .done = sync_done };
+
+static void pxs_cfg(void *d, struct xdg_surface *xs, uint32_t ser) {
+    struct bar_ctx *ctx = d;
+    xdg_surface_ack_configure(xs, ser);
+    if (!ctx->pmapped) {
+        ctx->pmapped = 1;
+        wl_surface_attach(ctx->psurf, ctx->pbuf, 0, 0);
+        wl_surface_commit(ctx->psurf);
+        // コンポジタがこのコミットまでを処理し終えたら "mapped" を出す
+        struct wl_callback *cb = wl_display_sync(g_dpy);
+        wl_callback_add_listener(cb, &sync_l, ctx);
+    } else {
+        wl_surface_commit(ctx->psurf);
+    }
+}
+static const struct xdg_surface_listener pxs_l = { .configure = pxs_cfg };
+
+static void pop_cfg(void *d, struct xdg_popup *p, int32_t x, int32_t y, int32_t w, int32_t h) {
+    struct bar_ctx *ctx = d;
+    (void)p;
+    printf("popup %d configured %d %d %d %d\n", ctx->idx, x, y, w, h);
+    fflush(stdout);
+}
+static void pop_done(void *d, struct xdg_popup *p) {
+    struct bar_ctx *ctx = d;
+    (void)p;
+    printf("popup %d done\n", ctx->idx);
+    fflush(stdout);
+}
+static const struct xdg_popup_listener pop_l = { .configure = pop_cfg, .popup_done = pop_done };
+
+// 親 bar の左上を原点に、anchor_rect (200,0,40,42) の下端中央（220,42）の下へ 120x80 を置く。
+// 期待する popup の位置は bar 内で (160, 42)、大きさは 120x80。
+static void make_popup(struct bar_ctx *ctx) {
+    int w = 120, h = 80, stride = w * 4, size = stride * h;
+    int fd = memfd_create("popup-buf", 0);
+    if (fd < 0 || ftruncate(fd, size) != 0) exit(4);
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
+    ctx->pbuf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(wm_base);
+    xdg_positioner_set_size(pos, w, h);
+    xdg_positioner_set_anchor_rect(pos, 200, 0, 40, 42);
+    xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_BOTTOM);
+    xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM);
+    ctx->psurf = wl_compositor_create_surface(compositor);
+    ctx->pxs = xdg_wm_base_get_xdg_surface(wm_base, ctx->psurf);
+    xdg_surface_add_listener(ctx->pxs, &pxs_l, ctx);
+    ctx->popup = xdg_surface_get_popup(ctx->pxs, NULL, pos);
+    xdg_popup_add_listener(ctx->popup, &pop_l, ctx);
+    zwlr_layer_surface_v1_get_popup(ctx->ls, ctx->popup);
+    xdg_positioner_destroy(pos);
+    wl_surface_commit(ctx->psurf);
+}
+
+static void destroy_popups(void) {
+    popups_destroyed = 1;
+    for (int i = 0; i < ctx_count; i++) {
+        struct bar_ctx *c = ctxs[i];
+        if (!c->popup) continue;
+        xdg_popup_destroy(c->popup);
+        xdg_surface_destroy(c->pxs);
+        wl_surface_destroy(c->psurf);
+        wl_buffer_destroy(c->pbuf);
+        c->popup = NULL;
+        c->pxs = NULL;
+        c->psurf = NULL;
+        c->pbuf = NULL;
+    }
+}
+
+static const char *surf_kind(struct wl_surface *s, int *idx) {
+    for (int i = 0; i < ctx_count; i++) {
+        if (ctxs[i]->psurf == s) { *idx = i; return "popup"; }
+        if (ctxs[i]->surface == s) { *idx = i; return "bar"; }
+    }
+    return NULL;
+}
+static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s, wl_fixed_t sx, wl_fixed_t sy) {
+    int idx = -1;
+    const char *kind = surf_kind(s, &idx);
+    (void)d; (void)p; (void)ser;
+    if (kind) {
+        printf("%s %d pointer-enter %d %d\n", kind, idx, wl_fixed_to_int(sx), wl_fixed_to_int(sy));
+        fflush(stdout);
+    }
+}
+static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s) { (void)d; (void)p; (void)ser; (void)s; }
+static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t sx, wl_fixed_t sy) { (void)d; (void)p; (void)t; (void)sx; (void)sy; }
+static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t b, uint32_t st) { (void)d; (void)p; (void)ser; (void)t; (void)b; (void)st; }
+static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d; (void)p; (void)t; (void)a; (void)v; }
+static const struct wl_pointer_listener ptr_l = {
+    .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,
+};
+static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
+    (void)d;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !pointer) {
+        pointer = wl_seat_get_pointer(s);
+        wl_pointer_add_listener(pointer, &ptr_l, NULL);
+        printf("pointer-ready\n");
+        fflush(stdout);
+    }
+}
+static const struct wl_seat_listener seat_l = { .capabilities = seat_caps };
 
 static void ls_cfg(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t ser, uint32_t w, uint32_t h) {
     struct bar_ctx *ctx = d;
@@ -529,6 +669,7 @@ static void ls_cfg(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t ser, uint
     wl_surface_commit(ctx->surface);
     printf("bar %d configured %u %u\n", ctx->idx, w, h);
     fflush(stdout);
+    if (popup_mode && !ctx->popup && !popups_destroyed) make_popup(ctx);
 }
 static void ls_closed(void *d, struct zwlr_layer_surface_v1 *ls) { (void)d; (void)ls; running = 0; }
 static const struct zwlr_layer_surface_v1_listener ls_l = { .configure = ls_cfg, .closed = ls_closed };
@@ -538,6 +679,8 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t n, const char *i
     if (strcmp(iface, wl_compositor_interface.name) == 0) compositor = wl_registry_bind(r, n, &wl_compositor_interface, 4);
     else if (strcmp(iface, wl_shm_interface.name) == 0) shm = wl_registry_bind(r, n, &wl_shm_interface, 1);
     else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) layer_shell = wl_registry_bind(r, n, &zwlr_layer_shell_v1_interface, 4);
+    else if (popup_mode && strcmp(iface, xdg_wm_base_interface.name) == 0) wm_base = wl_registry_bind(r, n, &xdg_wm_base_interface, 1);
+    else if (popup_mode && strcmp(iface, wl_seat_interface.name) == 0) seat = wl_registry_bind(r, n, &wl_seat_interface, 1);
     else if (strcmp(iface, wl_output_interface.name) == 0 && out_count < 8) {
         outputs[out_count++] = wl_registry_bind(r, n, &wl_output_interface, 1);
     }
@@ -547,12 +690,20 @@ static const struct wl_registry_listener reg_l = { .global = reg_global, .global
 
 int main(void) {
     signal(SIGTERM, on_term);
+    popup_mode = getenv("TEST_BAR_POPUP") != NULL;
     struct wl_display *dpy = wl_display_connect(NULL);
     if (!dpy) return 1;
+    g_dpy = dpy;
     struct wl_registry *reg = wl_display_get_registry(dpy);
     wl_registry_add_listener(reg, &reg_l, NULL);
     wl_display_roundtrip(dpy);
     if (!compositor || !shm || !layer_shell || out_count == 0) return 2;
+    if (popup_mode) {
+        if (!wm_base || !seat) return 5;
+        xdg_wm_base_add_listener(wm_base, &wm_l, NULL);
+        wl_seat_add_listener(seat, &seat_l, NULL);
+        signal(SIGUSR1, on_usr1);
+    }
 
     for (int i = 0; i < out_count; i++) {
         struct bar_ctx *ctx = calloc(1, sizeof(*ctx));
@@ -572,11 +723,40 @@ int main(void) {
         zwlr_layer_surface_v1_set_anchor(ls,
             ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
         zwlr_layer_surface_v1_set_exclusive_zone(ls, 42);
+        ctx->ls = ls;
+        if (ctx_count < 8) ctxs[ctx_count++] = ctx;
         zwlr_layer_surface_v1_add_listener(ls, &ls_l, ctx);
         wl_surface_commit(ctx->surface);
     }
 
-    while (running && wl_display_dispatch(dpy) != -1) {}
+    if (!popup_mode) {
+        while (running && wl_display_dispatch(dpy) != -1) {}
+    } else {
+        // SIGUSR1 を受けたら、bar を残したまま popup だけを破棄する（ツールチップの出入りと同じ）
+        while (running) {
+            while (wl_display_prepare_read(dpy) != 0) {
+                if (wl_display_dispatch_pending(dpy) == -1) goto out;
+            }
+            wl_display_flush(dpy);
+            struct pollfd pfd = { wl_display_get_fd(dpy), POLLIN, 0 };
+            int r = poll(&pfd, 1, 200);
+            if (r > 0) {
+                if (wl_display_read_events(dpy) == -1) break;
+            } else {
+                wl_display_cancel_read(dpy);
+                if (r < 0 && errno != EINTR) break;
+            }
+            if (wl_display_dispatch_pending(dpy) == -1) break;
+            if (destroy_req) {
+                destroy_req = 0;
+                destroy_popups();
+                wl_display_roundtrip(dpy);
+                printf("popups destroyed\n");
+                fflush(stdout);
+            }
+        }
+    }
+out:
     wl_display_disconnect(dpy);
     return 0;
 }
@@ -704,6 +884,91 @@ fn m18_three_monitor_output_config_and_per_output_layer_bar() {
         let _ = ch.kill();
         let _ = wait_with_timeout(&mut ch, Duration::from_secs(5));
     }
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
+    assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
+}
+
+// T-11a: レイヤーシェルを親にした popup（Waybar のツールチップ）が、各モニタの bar を基準に表示される。
+// 3 本の bar それぞれが get_popup で popup を出す。positioner は anchor_rect (200,0,40,42)・
+// anchor bottom・gravity bottom・size 120x80 なので、bar 内の位置は (160, 42) になる。
+// bar は各モニタの左上 (0,0)・(1920,0)・(3840,0) にあり、popup の内側 (50,30) は
+// グローバル座標 (k*1920 + 160 + 50, 42 + 30) = (k*1920 + 210, 72) に当たる。
+#[test]
+fn m18_layer_shell_popup_follows_bar_on_each_monitor() {
+    let rt = TempDir::new("layer_popup");
+    let ctl = build_ctl_client(rt.path());
+    let bar_bin = build_layer_bar_client(rt.path());
+
+    let (mut wm, wm_rx, wl, ctl_sock) = spawn_3mon_hibiki(rt.path(), "", &[]);
+
+    let mut bar = Command::new(&bar_bin)
+        .env("XDG_RUNTIME_DIR", rt.path())
+        .env("WAYLAND_DISPLAY", &wl)
+        .env("TEST_BAR_POPUP", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn bar");
+    let bar_pid = bar.id();
+    let bar_rx = spawn_line_reader(bar.stdout.take().unwrap());
+
+    // 3 本の popup が configure され、位置と大きさが positioner から計算した (160, 42, 120, 80) になること。
+    // configure を受け取れなければ、ここで失敗する（popup が処理されていない）。
+    let mut configured = [false; 3];
+    let mut mapped = [false; 3];
+    let mut pointer_ready = false;
+    collect_until(&bar_rx, Duration::from_secs(10), |l| {
+        let parts: Vec<&str> = l.split_whitespace().collect();
+        if l == "pointer-ready" {
+            pointer_ready = true;
+        } else if parts.len() >= 3 && parts[0] == "popup" {
+            let idx: usize = parts[1].parse().expect("popup index");
+            match parts[2] {
+                "configured" => {
+                    assert_eq!(parts[3..].join(" "), "160 42 120 80", "popup {} geometry: {}", idx, l);
+                    configured[idx] = true;
+                }
+                "mapped" => mapped[idx] = true,
+                _ => panic!("unexpected popup line: {}", l),
+            }
+        }
+        configured.iter().all(|&b| b) && mapped.iter().all(|&b| b)
+    });
+
+    // ポインタを動かして seat にポインタ機能を出させ、bar クライアントが wl_pointer を取るのを待つ
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 5 300", "hibiki: ctl pointer-move");
+    if !pointer_ready {
+        wait_for_line(&bar_rx, Duration::from_secs(5), |l| l == "pointer-ready");
+    }
+
+    // 各モニタの popup の内側 (50,30) へ動かすと、その popup に pointer-enter が届くこと。
+    // popup を bar のモニタではなく出力座標の原点を基準に置くと、2 枚目・3 枚目では届かない。
+    let mut entered = Vec::new();
+    for k in 0..3 {
+        let x = k * 1920 + 210;
+        send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, &format!("pointer-move {} 72", x), "hibiki: ctl pointer-move");
+        let line = wait_for_line(&bar_rx, Duration::from_secs(5), |l| {
+            l.starts_with("popup ") && l.ends_with(" pointer-enter 50 30")
+        });
+        let idx: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        entered.push(idx);
+    }
+    entered.sort();
+    entered.dedup();
+    assert_eq!(entered.len(), 3, "3 つのモニタで、別々の popup に pointer-enter が届くこと: {:?}", entered);
+
+    // bar を残して popup だけを破棄しても、コンポジタが応答し続けること
+    let sig = Command::new("kill")
+        .args(["-USR1", &bar_pid.to_string()])
+        .status()
+        .expect("kill -USR1");
+    assert!(sig.success());
+    wait_for_line(&bar_rx, Duration::from_secs(5), |l| l == "popups destroyed");
+    send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2130 72", "hibiki: ctl pointer-move");
+
+    // bar ごと切断しても、コンポジタが終了コード 0 で終わること
+    let _ = bar.kill();
+    let _ = wait_with_timeout(&mut bar, Duration::from_secs(5));
     send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "key 65 69", "hibiki: ctl key");
     assert_eq!(wait_with_timeout(&mut wm, Duration::from_secs(5)).code(), Some(0));
 }
