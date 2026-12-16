@@ -96,6 +96,7 @@ fn spawn_line_reader<R: std::io::Read + Send + 'static>(reader: R) -> mpsc::Rece
     rx
 }
 
+#[track_caller]
 fn wait_for_line<F>(rx: &mpsc::Receiver<String>, timeout: Duration, mut pred: F) -> String
 where
     F: FnMut(&str) -> bool,
@@ -119,6 +120,7 @@ where
     }
 }
 
+#[track_caller]
 fn collect_until<F>(rx: &mpsc::Receiver<String>, timeout: Duration, mut stop: F) -> Vec<String>
 where
     F: FnMut(&str) -> bool,
@@ -934,12 +936,14 @@ fn m18_layer_shell_popup_follows_bar_on_each_monitor() {
         }
         configured.iter().all(|&b| b) && mapped.iter().all(|&b| b)
     });
+    println!("段階1: 3 つの popup が configure（160 42 120 80）され、mapped になった");
 
     // ポインタを動かして seat にポインタ機能を出させ、bar クライアントが wl_pointer を取るのを待つ
     send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 5 300", "hibiki: ctl pointer-move");
     if !pointer_ready {
         wait_for_line(&bar_rx, Duration::from_secs(5), |l| l == "pointer-ready");
     }
+    println!("段階2: bar クライアントが wl_pointer を取得した");
 
     // 各モニタの popup の内側 (50,30) へ動かすと、その popup に pointer-enter が届くこと。
     // popup を bar のモニタではなく出力座標の原点を基準に置くと、2 枚目・3 枚目では届かない。
@@ -951,6 +955,7 @@ fn m18_layer_shell_popup_follows_bar_on_each_monitor() {
             l.starts_with("popup ") && l.ends_with(" pointer-enter 50 30")
         });
         let idx: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        println!("段階3: モニタ {} (x={}) の popup 内で、popup {} に pointer-enter が届いた", k, x, idx);
         entered.push(idx);
     }
     entered.sort();
@@ -964,6 +969,7 @@ fn m18_layer_shell_popup_follows_bar_on_each_monitor() {
         .expect("kill -USR1");
     assert!(sig.success());
     wait_for_line(&bar_rx, Duration::from_secs(5), |l| l == "popups destroyed");
+    println!("段階4: popup を破棄した");
     send_ctl_and_wait(&ctl, &ctl_sock, &wm_rx, "pointer-move 2130 72", "hibiki: ctl pointer-move");
 
     // bar ごと切断しても、コンポジタが終了コード 0 で終わること
