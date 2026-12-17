@@ -169,7 +169,7 @@ layer_new_surface_handler(li: ptr, data: ptr) {
         wlr_layer_surface_v1_destroy(ls)
         return
     }
-    record = c_calloc(1, layer_off(10))
+    record = c_calloc(1, layer_off(11))
     if record == null {
         return
     }
@@ -184,7 +184,34 @@ layer_new_surface_handler(li: ptr, data: ptr) {
         c_offsetof("struct wlr_surface", "events.unmap")), fn_ptr(layer_surface_unmap_handler), record))
     store_ptr(ptr_add(record, layer_off(5)), sig_add(ptr_add(ls,
         c_offsetof("struct wlr_layer_surface_v1", "events.destroy")), fn_ptr(layer_destroy_handler), record))
+    store_ptr(ptr_add(record, layer_off(10)), sig_add(ptr_add(ls,
+        c_offsetof("struct wlr_layer_surface_v1", "events.new_popup")), fn_ptr(layer_popup_new_handler), record))
     wl_list_insert(load_ptr(ptr_add(layers_head, c_offsetof("struct wl_list", "prev"))), record)
+}
+
+// レイヤーシェルのサーフェスを親にした popup（Waybar のツールチップ等）を、bar の scene tree の下へ付け替える。
+// xdg_popup_new_handler は、親が空の popup を layer_tree_overlay（出力の原点）の下へ付けるため、
+// そのままでは bar の位置と無関係な場所に置かれる。
+layer_popup_new_handler(li: ptr, data: ptr) {
+    record = li_owner(li)
+    popup = data
+    if record == null or popup == null {
+        return
+    }
+    scene_layer = layer_scene(record)
+    if scene_layer == null {
+        return
+    }
+    bar_tree = load_ptr(ptr_add(scene_layer, c_offsetof("struct wlr_scene_layer_surface_v1", "tree")))
+    base = load_ptr(ptr_add(popup, c_offsetof("struct wlr_xdg_popup", "base")))
+    if bar_tree == null or base == null {
+        return
+    }
+    popup_tree = load_ptr(ptr_add(base, c_offsetof("struct wlr_xdg_surface", "data")))
+    if popup_tree == null {
+        return
+    }
+    wlr_scene_node_reparent(layer_tree_node(popup_tree), layer_tree_node(bar_tree))
 }
 
 layer_surface_commit_handler(li: ptr, data: ptr) {
@@ -235,6 +262,7 @@ layer_destroy_handler(li: ptr, data: ptr) {
     li_remove(load_ptr(ptr_add(record, layer_off(2))))
     li_remove(load_ptr(ptr_add(record, layer_off(3))))
     li_remove(load_ptr(ptr_add(record, layer_off(4))))
+    li_remove(load_ptr(ptr_add(record, layer_off(10))))
     li_remove(li)
     wl_list_remove(record)
     c_free(record)
